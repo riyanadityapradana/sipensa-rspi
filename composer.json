@@ -1,0 +1,5 @@
+{
+  "name": "rspi/sipensa-rspi",
+  "description": "Portal persetujuan dan monitoring sarpras berbasis PHP Native",
+  "require": {"php": ">=8.1", "ext-pdo_mysql": "*", "ext-fileinfo": "*", "ext-gd": "*", "tecnickcom/tcpdf": "^6.7"}
+}

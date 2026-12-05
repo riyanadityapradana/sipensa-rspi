@@ -1,0 +1,7 @@
+.env
+/storage/*
+!/storage/.htaccess
+!/storage/.gitkeep
+/tests/artifacts/
+/vendor/
+/.local-credentials.txt

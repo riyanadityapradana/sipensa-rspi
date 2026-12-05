@@ -1,0 +1,5 @@
+Options -Indexes
+DirectoryIndex index.php
+<FilesMatch "(?i)^(\.env.*|composer\.(json|lock)|README\.md|\.local-credentials\.txt)$">
+  Require all denied
+</FilesMatch>
