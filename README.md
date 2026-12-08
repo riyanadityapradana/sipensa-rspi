@@ -19,9 +19,9 @@ Konfigurasi lokal saat ini:
 | Aplikasi | `C:\xampp\htdocs\sipensa-rspi` |
 | Database SIPENSA | `127.0.0.1` / `sipensa_rspi` |
 | Sumber pengajuan dan pegawai | `192.168.1.4` / `sik9` |
-| Sinkronisasi keputusan final PJ | **Aktif** (`SIMRS_SYNC_ENABLED=1`, aktivasi SPSDP-26) |
+| Sinkronisasi keputusan Keuangan | **Aktif** (`SIMRS_SYNC_ENABLED=1`, alur SPSDP-35) |
 
-Semua pembacaan pengajuan menggunakan data SIMRS sebenarnya. Tidak ada data contoh di database aplikasi. Sesuai SPSDP-26, sinkronisasi keputusan final PJ telah diaktifkan pada instalasi lokal setelah pemeriksaan koneksi dan hak pembaruan. Saat pengguna berizin menyimpan `Disetujui PJ` atau `Ditolak PJ`, aplikasi memperbarui kolom `sik9.pengajuan_inventaris.status` menjadi `Disetujui` atau `Ditolak`. `Cek Teknis`, lampiran dan transaksi pendukung tetap disimpan di database lokal. Pengujian otomatis memakai database terpisah; tidak ada keputusan pada pengajuan SIMRS sebenarnya yang dibuat sebagai bagian dari pengujian.
+Semua pembacaan pengajuan menggunakan data SIMRS sebenarnya. Tidak ada data contoh di database aplikasi. Sesuai SPSDP-35, `Cek Teknis`, `Disetujui PJ` dan `Ditolak PJ` hanya disimpan di database web. Status SIMRS baru diperbarui saat pengguna berizin memvalidasi Keuangan: `Disetujui Keuangan` dan `Disetujui Sebagian` menjadi `Disetujui`, sedangkan `Ditolak Keuangan` menjadi `Ditolak`. Jumlah, anggaran, catatan dan identitas validator tetap disimpan di database web. Status historis tidak diubah secara otomatis. Pengujian memakai database terpisah; tidak ada keputusan pada pengajuan SIMRS sebenarnya yang dibuat sebagai bagian dari pengujian.
 
 ## Fitur
 
@@ -31,7 +31,7 @@ Semua pembacaan pengajuan menggunakan data SIMRS sebenarnya. Tidak ada data cont
 - Detail pengajuan, verifikasi PJ, validasi anggaran penuh/sebagian/ditolak, progres pembelian/pengerjaan dan nilai realisasi.
 - 15 permission sesuai SDD. Izin berlaku pada halaman, endpoint, foto dan payload API. Akun dengan hanya izin `PENGAJUAN_FILTER_PJ_APPROVED` dibatasi ke pengajuan disetujui, termasuk akses detail langsung.
 - Unggah JPG/PNG/WebP maksimal 5 MB dan 20 megapiksel; gambar di-encode ulang ke JPEG. Berkas tidak disajikan langsung dari storage.
-- Foto survei dikunci setelah validasi Keuangan. Bukti serah terima memerlukan persetujuan Keuangan. Pekerjaan Selesai memerlukan foto BAST; setelah Selesai, progres dan lampiran dikunci.
+- Foto survei dikunci setelah validasi Keuangan. Bukti serah terima memerlukan persetujuan PJ dan keputusan Keuangan, termasuk penolakan anggaran. Pekerjaan Selesai memerlukan foto BAST; setelah Selesai, progres dan lampiran dikunci.
 - Keputusan PJ final dan validasi Keuangan final tidak dapat ditimpa. Formulir lama ditolak menggunakan nomor versi.
 - Rekapitulasi beserta seluruh hasil filter, total estimasi/pagu/realisasi, ekspor PDF dan XLSX.
 - CRUD akun, pencarian pegawai SIMRS, aktivasi/nonaktivasi, reset password dan matriks permission. Administrator aktif terakhir tidak dapat dinonaktifkan atau kehilangan izin administrasi.
@@ -52,9 +52,24 @@ Status `Disetujui`/`Ditolak` SIMRS yang sudah ada dipetakan sebagai status PJ ke
 
 Untuk memindahkan data lokal yang sudah disepakati, ekspor database `sipensa_rspi` dan salin storage secara terpisah. Pada database hasil restore, **jangan** jalankan installer. Lindungi dan perbarui kredensial serta periksa ulang seluruh akun dan transaksi sebelum digunakan.
 
+Untuk instalasi yang sudah berjalan, setelah pull kode SPSDP-35/36/37 jalankan migrasi berikut dari folder proyek pada server tujuan. `WEB_DB_HOST` harus loopback dan nama database berawalan `sipensa_`:
+
+```text
+php bin/migrate-finance-sync.php --check
+php bin/migrate-finance-sync.php --apply
+php bin/migrate-nonbudget-execution.php --check
+php bin/migrate-nonbudget-execution.php --apply
+php bin/migrate-execution-tracking.php --check
+php bin/migrate-execution-tracking.php --apply
+```
+
+Migrasi Keuangan menambah empat kolom jurnal pada database web. Migrasi pelaksanaan tanpa anggaran menyiapkan nullable dan audit. Migrasi tracking menambah metode/estimasi/tanggal selesai beserta indeks, memetakan status lama ke Sedang Diproses, lalu menyederhanakan ENUM. Migrasi tracking juga memastikan prasyarat SPSDP-36 terpenuhi, sehingga dapat dijalankan langsung pada instalasi yang sudah memakai SPSDP-35. Semua perintah dapat dijalankan ulang, tidak mengubah keputusan PJ/Keuangan dan tidak menulis SIMRS. Migrasi tracking menaikkan `version` hanya pada baris yang dikonversi; muat ulang form pengajuan setelah migrasi. Instalasi baru sudah memakai schema terbaru.
+
 ## Konsistensi dua server
 
-Ketika sinkronisasi aktif, keputusan final PJ memakai jurnal `sync_jobs`, penguncian baris serta transaksi lokal dan SIMRS. Jika pembaruan SIMRS gagal, transaksi web dibatalkan. Jika koneksi terputus ketika commit sehingga hasilnya belum pasti, jurnal tetap pending dan tindakan berikutnya dikunci; database terpisah tidak dianggap memiliki transaksi atomik tunggal.
+Keputusan PJ tidak menulis SIMRS dan tidak membuat jurnal sinkronisasi. Keputusan Keuangan memerlukan sinkronisasi aktif serta engine InnoDB pada tabel sumber. Sebelum memperbarui SIMRS, aplikasi mengunci ekstensi web dan menyimpan reservasi jurnal `sync_jobs` yang memuat keputusan, jumlah, anggaran, catatan, aktor dan waktu. Transaksi berikutnya memeriksa ulang versi lokal, status dan jumlah sumber di bawah penguncian baris. Permintaan bersamaan hanya menerima satu keputusan.
+
+Jika pembaruan SIMRS atau penyimpanan Keuangan gagal sebelum commit, kedua transaksi dibatalkan dan jurnal kegagalan dipertahankan untuk pemeriksaan serta percobaan ulang. Jika koneksi terputus ketika commit sehingga hasilnya belum pasti, jurnal tetap pending dan tindakan berikutnya dikunci; database terpisah tidak dianggap memiliki transaksi atomik tunggal.
 
 Periksa jurnal melalui **Log Audit**, lalu jalankan:
 
@@ -63,7 +78,7 @@ php bin/reconcile.php
 php bin/reconcile.php --apply
 ```
 
-Perintah pertama hanya memeriksa. `--apply` memperbaiki **data SIPENSA saja** setelah membaca status SIMRS dan nomor versi. Kondisi konflik ditandai `review` dan perlu pemeriksaan administrator; perintah ini tidak menulis ke SIMRS. Jalankan pemeriksaan berkala melalui Task Scheduler/cron setelah operasional disetujui.
+Perintah pertama hanya memeriksa. `--apply` memperbaiki **data SIPENSA saja** setelah membaca status SIMRS, payload jurnal dan nomor versi. Pemulihan menyimpan keputusan Keuangan dengan aktor/waktu asli tanpa menimpa keputusan PJ; pengulangan tidak menggandakan keputusan atau audit. Kondisi konflik ditandai `review` dan perlu pemeriksaan administrator. Jurnal PJ lama juga ditahan untuk pemeriksaan manual, bukan diputar ulang sebagai keputusan Keuangan. Perintah ini tidak menulis ke SIMRS. Jalankan pemeriksaan berkala melalui Task Scheduler/cron setelah operasional disetujui.
 
 ## Endpoint API
 
@@ -92,9 +107,11 @@ node tests/integration.mjs
 php tests/setup.php --cleanup
 ```
 
-PHP dan Chrome lokal digunakan oleh pengujian; ubah lokasi executable pada script untuk sistem operasi lain. Suite menguji API, urutan persetujuan, validasi parsial, unggahan, BAST, penguncian versi, jurnal pemulihan, pencabutan akses, PDF/XLSX, dan tampilan desktop/mobile. Artefak terdapat di `tests/artifacts` dan diabaikan Git. Bila dua database uji masih berisi data dari eksekusi sebelumnya, script setup menolak mengubahnya; cleanup hanya menjatuhkan dua database uji yang namanya tetap tersebut.
+PHP dan Chrome lokal digunakan oleh pengujian; ubah lokasi executable pada script untuk sistem operasi lain. Suite menguji API, urutan persetujuan, validasi parsial, unggahan, BAST, penguncian versi, pencabutan akses, PDF/XLSX, dan tampilan desktop/mobile. Artefak terdapat di `tests/artifacts` dan diabaikan Git. Bila dua database uji masih berisi data dari eksekusi sebelumnya, script setup menolak mengubahnya; cleanup hanya menjatuhkan dua database uji yang namanya tetap tersebut.
 
-Hasil awal: **93 pemeriksaan terisolasi dan 19 pemeriksaan instalasi Apache/SIMRS secara baca saja lulus**. Akun sementara untuk pemeriksaan langsung dihapus setelah selesai. Koneksi baca SIMRS berhasil, terdapat tiga pengajuan pada periode November 2026 saat verifikasi. Jumlah dapat berubah mengikuti data SIMRS. Sinkronisasi tulis ke SIMRS produksi sengaja belum diuji/diaktifkan.
+Pada 8 Desember 2026, tiga script pengujian tambahan untuk sinkronisasi Keuangan, pelaksanaan tanpa anggaran dan tracking dihapus sesuai permintaan pembersihan. Angka verifikasi pada riwayat tiket di bawah mencatat hasil sebelum pembersihan. Modul di `app/` serta script migrasi di `bin/` tetap diperlukan untuk fungsi aplikasi dan pembaruan database server.
+
+Hasil awal sebelum aktivasi SPSDP-26: **93 pemeriksaan terisolasi dan 19 pemeriksaan instalasi Apache/SIMRS secara baca saja lulus**. Akun sementara untuk pemeriksaan langsung dihapus setelah selesai. Koneksi baca SIMRS berhasil, terdapat tiga pengajuan pada periode November 2026 saat verifikasi. Jumlah dapat berubah mengikuti data SIMRS. Hasil terbaru dicatat pada bagian tiket masing-masing di bawah; sinkronisasi tulis ke SIMRS sebenarnya tidak dilakukan sebagai pengujian.
 
 ### Perbaikan SPSDP-25 — foto galeri gagal secara acak
 
@@ -105,6 +122,8 @@ Regresi `php tests/config-isolation.php` memeriksa bahwa bootstrap tidak menguba
 Verifikasi 1 Desember 2026: sebelum perbaikan, 34 dari 48 permintaan foto bersamaan pada Apache lokal gagal HTTP 503. Setelah perbaikan, seluruh 48 permintaan berhasil. Galeri asli juga diperiksa melalui 16 pemuatan ulang di Chrome desktop/HP: semua 48 respons foto HTTP 200 dan gambar berhasil di-decode. Suite terisolasi lulus 94 pemeriksaan, ditambah regresi isolasi environment. Data dan berkas foto yang sudah ada hanya dibaca; deployment ke server lain tidak dilakukan.
 
 ### SPSDP-26 — aktivasi sinkronisasi keputusan final PJ
+
+Catatan historis: pemicu sinkronisasi PJ pada tiket ini telah diganti oleh keputusan Keuangan sesuai SPSDP-35.
 
 Pesan pada tiket disebabkan `SIMRS_SYNC_ENABLED=0`, yaitu pembatasan awal pengujian lokal. Pada 1 Desember 2026, sesuai permintaan pengerjaan tiket, `.env` instalasi ini diubah menjadi `SIMRS_SYNC_ENABLED=1` setelah pemeriksaan baca saja terhadap koneksi `192.168.1.4/sik9`, enum status, engine InnoDB, serta grant pembaruan status. Konfigurasi `.env.example` tetap nonaktif sebagai nilai awal instalasi baru; file `.env` aktif tidak masuk GitHub.
 
@@ -139,6 +158,8 @@ Verifikasi 1 Desember 2026: **126 pemeriksaan lulus**, termasuk login pertama ta
 
 ### SPSDP-29 — Tahap 03 mengikuti persetujuan anggaran
 
+Catatan historis: SPSDP-36 memperluas kesiapan Tahap 03 dan akses BAST agar keputusan `Ditolak Keuangan` juga dapat dilanjutkan. Izin per tindakan dan penguncian setelah Selesai tetap berlaku.
+
 Panel **Tahap 03: Pelaksanaan & serah terima** hanya dirender setelah PJ menyetujui dan Keuangan menetapkan `Disetujui Keuangan` atau `Disetujui Sebagian`. Pengguna juga harus memiliki minimal satu izin `TINDAK_LANJUT_UPDATE`, `TINDAK_LANJUT_CLOSE`, `LAMPIRAN_BAST_VIEW`, atau `LAMPIRAN_BAST_UPLOAD`; masing-masing kontrol tetap mengikuti izin spesifiknya. Tanpa keputusan Keuangan atau ketika `Ditolak Keuangan`, panel dan formulirnya tidak dimasukkan ke HTML.
 
 API detail menyediakan `tahap_pelaksanaan_terbuka`, yang dihitung dari keputusan sebenarnya sebelum rincian Keuangan disaring. Dengan demikian, petugas pelaksanaan yang tidak memiliki `VALIDASI_KEUANGAN_VIEW` tetap dapat bekerja setelah anggaran disetujui tanpa menerima rincian validasi Keuangan. Metadata BAST dan endpoint `file.php` juga memeriksa kesiapan tahap; berkas lama tidak dapat diakses langsung sebelum persetujuan atau setelah penolakan. Mutasi progres, penutupan, unggah dan hapus BAST memakai aturan yang sama di dalam transaksi.
@@ -146,6 +167,8 @@ API detail menyediakan `tahap_pelaksanaan_terbuka`, yang dihitung dari keputusan
 Verifikasi 2 Desember 2026: **158 pemeriksaan lulus**, termasuk semua keputusan Keuangan, masing-masing dari empat permission, pencabutan izin, akses tanpa izin melihat Keuangan, penolakan aksi API langsung, metadata BAST lama dan unduhan langsung, serta pemeriksaan DOM desktop/HP. Pengujian menggunakan database terpisah; perubahan ini tidak memerlukan migrasi database maupun perubahan pengaturan sinkronisasi.
 
 ### SPSDP-30 — isian pelaksanaan boleh kosong saat berjalan
+
+Penyesuaian SPSDP-36: pada `Ditolak Keuangan`, Nomor SPK/faktur dan Nilai realisasi juga boleh NULL saat penutupan. Catatan pelaksanaan dan foto BAST tetap wajib saat Selesai; catatan PJ opsional sejak verifikasi.
 
 Pada status `On Proses Pembelian` dan `On Proses Pengerjaan`, Nomor SPK/faktur, Nilai realisasi dan Catatan pelaksanaan bersifat opsional. Isian kosong, spasi saja, atau JSON `null` disimpan sebagai SQL `NULL`. Nilai `0` yang sengaja diisi tetap disimpan sebagai angka nol. Pada PATCH, field yang tidak dikirim mempertahankan nilai sebelumnya; field kosong yang dikirim secara eksplisit membersihkan nilai tersebut selama status masih berjalan.
 
@@ -173,7 +196,7 @@ Kop resmi memakai `setting.nama_instansi`, `alamat_instansi`, `kabupaten`, `prop
 
 QR dibuat lokal menggunakan modul 2D TCPDF 6.10.0 yang disertakan beserta lisensi LGPL. Payload JSON memuat aplikasi, nomor pengajuan, peran, nama, NIP/NIK, keputusan dan waktu yang tercatat. Pengaju memakai tanggal pengajuan tanpa mengarang jam pengajuan. PJ memakai identitas verifikator sebenarnya, sedangkan kolom PJ yang masih menunggu menampilkan pejabat yang ditunjuk. Keuangan memakai identitas validator. Status SIMRS saja tidak membuat QR pengesahan PJ jika identitas dan waktu verifikasi web belum tercatat. Cetak tidak mengubah keputusan maupun data sumber.
 
-Dokumen mengikuti izin Keuangan dan lampiran yang sudah berlaku. Tanpa `VALIDASI_KEUANGAN_VIEW`, rincian dan QR Keuangan tidak dicetak; validasi yang sudah ada disebut tercatat dengan rincian dibatasi. Foto survei memerlukan `LAMPIRAN_SURVEI_VIEW`; BAST memerlukan `LAMPIRAN_BAST_VIEW` serta persetujuan PJ/Keuangan sesuai SPSDP-29. Lampiran mulai pada halaman kedua; kategori survei dan BAST dapat berbagi halaman sesuai SPSDP-33, memakai grid dua kolom, rasio asli dan keterangan di bawah gambar. Kategori kosong tidak membuat halaman kosong. Lokasi berkas dibatasi pada folder uploads; foto rusak/hilang atau lokasi yang tidak sah menghasilkan penanda Foto tidak tersedia. Logo dan foto didekode serta dienkode ulang sebagai raster; tidak memuat URL dari teks pengguna. Respons PDF bersifat `private, no-store`.
+Dokumen mengikuti izin Keuangan dan lampiran yang sudah berlaku. Tanpa `VALIDASI_KEUANGAN_VIEW`, rincian dan QR Keuangan tidak dicetak; validasi yang sudah ada disebut tercatat dengan rincian dibatasi. Foto survei memerlukan `LAMPIRAN_SURVEI_VIEW`; BAST memerlukan `LAMPIRAN_BAST_VIEW` serta persetujuan PJ dan keputusan Keuangan, termasuk penolakan sesuai SPSDP-36. Lampiran mulai pada halaman kedua; kategori survei dan BAST dapat berbagi halaman sesuai SPSDP-33, memakai grid dua kolom, rasio asli dan keterangan di bawah gambar. Kategori kosong tidak membuat halaman kosong. Lokasi berkas dibatasi pada folder uploads; foto rusak/hilang atau lokasi yang tidak sah menghasilkan penanda Foto tidak tersedia. Logo dan foto didekode serta dienkode ulang sebagai raster; tidak memuat URL dari teks pengguna. Respons PDF bersifat `private, no-store`.
 
 Verifikasi 3 Desember 2026: **270 pemeriksaan aplikasi lulus**, ditambah **53 pemeriksaan PDF/QR independen** dan **2 pemeriksaan identitas yang tidak tersedia**. Mencakup kondisi awal, Cek Teknis, persetujuan penuh/sebagian, penolakan PJ/Keuangan, identitas verifikator yang berbeda dari PJ penugasan, akses terbatas, pencabutan izin, foto portrait/landscape, banyak foto dan keterangan panjang, batas halaman cetak, serta tombol desktop/HP. QR dibaca dari PDF yang telah dirender menggunakan jsQR/ZXing. Pemeriksaan pada sumber SIMRS terkonfigurasi dilakukan baca-saja dan kop/logo aktual berhasil dirender. Tidak diperlukan migrasi database. Penanda pembuat setelah login berada di sidebar, tepat di bawah Portal Internal Rumah Sakit; penanda di halaman login tetap tersedia.
 
@@ -218,3 +241,51 @@ Nama unduhan PDF dan XLSX menggunakan awalan `Rekapitulasi_Pengadaan_`. Pilihan 
 Pengambilan transaksi tetap berawal dari `SIMRS.pengajuan_inventaris`, dengan identitas pegawai/departemen dari SIMRS. Status, pagu dan realisasi digabung dari ekstensi WEB berdasarkan `no_pengajuan` yang benar-benar ditemukan pada sumber. Query, rumus agregasi, permission dan konfigurasi koneksi tidak diubah. Pemeriksaan baca-saja pada konfigurasi lokal menemukan empat transaksi sumber; nomor transaksi dan ketiga total sesuai query sumber/ekstensi yang dihitung terpisah. SIMRS lokal terkonfigurasi ke `192.168.1.4/sik9`, sedangkan ekstensi pengembangan tetap `127.0.0.1/sipensa_rspi` sesuai lingkup kerja lokal; tidak ada penerapan ke server tujuan dalam tiket ini.
 
 Verifikasi 4 Desember 2026: **290 pemeriksaan aplikasi lulus**, termasuk struktur XML workbook dengan parser independen, format header/title/total, nama file berbagai rentang tanggal, data kosong, nol/NULL, izin ekspor, kombinasi Departemen/Pemohon/status/urgensi, serta data ekstensi tanpa pengajuan sumber yang tidak ikut menambah baris atau nominal. Tampilan diperiksa di desktop 1440×1050, tablet 820×1180 dan HP 390×844. **8 pemeriksaan PDF independen lulus** untuk metadata judul, tajuk, seluruh nomor transaksi dan ketiga total pada laporan normal maupun terfilter melalui `node tests/verify-report-pdf.mjs`. PNG hasil render dan workbook contoh tersimpan di `tests/artifacts`. Tidak diperlukan migrasi database maupun perubahan `.env`.
+
+### SPSDP-35 — sinkronisasi SIMRS dipicu keputusan Keuangan
+
+Acuan: [SPSDP-35](https://pelitainsani.atlassian.net/browse/SPSDP-35), dibaca 7 Desember 2026; tidak ada komentar tambahan. Seluruh keputusan PJ (`Cek Teknis`, `Disetujui PJ`, `Ditolak PJ`) kini hanya memperbarui ekstensi web dan audit lokal. Keputusan PJ tetap final dan alur izin yang sudah ada tetap berlaku.
+
+| Keputusan Keuangan pada web | Status SIMRS |
+| --- | --- |
+| Disetujui Keuangan | Disetujui |
+| Disetujui Sebagian | Disetujui |
+| Ditolak Keuangan | Ditolak |
+
+Hanya kolom `pengajuan_inventaris.status` pada SIMRS yang diperbarui. Jumlah, anggaran, catatan, validator dan waktu disimpan di web; keputusan PJ tidak ditimpa oleh Keuangan. Penolakan PJ tetap mencegah validasi Keuangan. Gagal sinkronisasi tidak menyimpan keputusan Keuangan, sehingga dapat dicoba kembali; permintaan bersamaan, form lama dan keputusan yang sudah final ditolak sesuai keadaan terakhir. Pengajuan historis yang sebelumnya disetujui SIMRS tetap dapat divalidasi tanpa mengarang identitas verifikator PJ.
+
+Migrasi `bin/migrate-finance-sync.php` menambah `sync_stage`, `target_finance`, `jumlah_disetujui` dan `anggaran_disetujui` pada `sync_jobs`. Baris lama diberi tahap PJ dan payload lamanya dipertahankan. Pada 7 Desember 2026 migrasi sudah diterapkan pada **127.0.0.1/sipensa_rspi**. Perbandingan sebelum/sesudah memastikan seluruh status sumber, keputusan PJ/Keuangan, audit dan isi kolom jurnal lama tetap sama. Konfigurasi `.env` tidak diubah. Tidak ada UPDATE atau DDL pada SIMRS sebenarnya, dan tidak ada push GitHub maupun penerapan ke server 192.168.1.108. Setelah pull pada instalasi server yang sudah ada, jalankan perintah migrasi pada petunjuk deployment di atas.
+
+Verifikasi: **297 pemeriksaan integrasi/API/browser**, **62 pemeriksaan sinkronisasi/pemulihan/migrasi**, **147 pemeriksaan PDF/QR independen**, **8 pemeriksaan PDF laporan**, **3 kasus layout panjang** dan **2 pemeriksaan identitas** lulus. Pemeriksaan mencakup PJ dengan sinkronisasi nonaktif dan UPDATE sumber diblokir, seluruh pemetaan Keuangan, rollback kedua database, percobaan ulang, pengiriman serentak dua proses, pemulihan idempoten, konflik jurnal lama, engine nontransaksional, migrasi schema lama serta formulir desktop/HP. Ukuran QR diperiksa dari batas piksel hitam yang tercetak agar perkiraan sudut detektor tidak menghasilkan kegagalan palsu; batas ukuran modul dan quiet zone tetap diperiksa. Semua penulisan pengujian terbatas pada `sipensa_test_web` dan `sipensa_test_simrs`. Pemeriksaan koneksi/enum/engine/grant SIMRS sebenarnya hanya baca-saja.
+
+### SPSDP-36 — pelaksanaan dan BAST setelah penolakan anggaran
+
+Penyesuaian SPSDP-37: Perbaikan / Penggantian Unit RS kini merupakan **jenis pelaksanaan**, sementara status progres memakai Belum Ditindaklanjuti, Sedang Diproses dan Selesai. Pada penolakan anggaran, input SPK/faktur serta realisasi disembunyikan dan disimpan NULL.
+
+Acuan: [SPSDP-36](https://pelitainsani.atlassian.net/browse/SPSDP-36), dibaca 7 Desember 2026; tidak ada komentar tambahan. Tahap 03 kini terbuka setelah PJ menyetujui dan Keuangan menetapkan keputusan apa pun dari tiga pilihan yang sah. Jika Keuangan belum memvalidasi, panel tetap tersembunyi dan endpoint progres/BAST tetap menolak tindakan. Pengguna harus memiliki minimal satu izin pelaksanaan atau BAST; setiap kontrol dan endpoint memeriksa izin spesifiknya. Akun tanpa izin melihat Keuangan tetap dapat bekerja melalui kemampuan pelaksanaan tanpa menerima rincian nominal, catatan atau identitas validator Keuangan.
+
+Pada `Ditolak Keuangan`, dropdown menambahkan **Perbaikan / Penggantian Unit RS**, untuk tindak lanjut menggunakan perbaikan atau stok unit RS. Pilihan ini memerlukan `TINDAK_LANJUT_UPDATE` dan hanya berlaku pada penolakan anggaran. Status baru disimpan utuh pada ekstensi, audit, laporan dan PDF; beranda menghitungnya dalam **Dalam Pelaksanaan**. Bukti serah terima dapat diunggah, dilihat dan dihapus sesuai izin sebelum Selesai, termasuk melalui URL file dan lampiran PDF.
+
+Catatan PJ opsional sejak tahap verifikasi dan isian kosong disimpan sebagai SQL NULL, karena keputusan Keuangan belum diketahui saat PJ memverifikasi. Catatan PJ yang sudah ada tidak dihapus atau diubah oleh tahap pelaksanaan. Saat Keuangan menolak, Nomor SPK/faktur dan Nilai realisasi boleh NULL pada progres maupun penutupan ke Selesai. Nilai nol yang sengaja diisi tetap dibedakan dari NULL; isian angka tidak sah dan teks terlalu panjang tetap ditolak. PATCH yang menghilangkan suatu field mempertahankan nilai sebelumnya; blank/null eksplisit membersihkannya.
+
+Untuk Selesai, **catatan pelaksanaan dan minimal satu foto BAST tetap wajib**. Persetujuan Keuangan penuh/sebagian tetap meminta SPK/faktur dan Nilai realisasi saat penutupan. Form HTML, JavaScript dan API mengikuti aturan yang sama. Setelah Selesai, progres dan foto terkunci. Progres/penutupan tidak membuat sinkronisasi SIMRS baru: pengajuan yang ditolak anggarannya tetap berstatus SIMRS `Ditolak`, sementara PJ tetap `Disetujui PJ` sesuai SPSDP-35.
+
+Migrasi `bin/migrate-nonbudget-execution.php` menambah opsi ENUM tanpa mengubah urutan/nilai lama, memperlebar kolom status audit menjadi VARCHAR(50) dan memastikan `catatan_pj`, `nilai_realisasi`, serta `no_referensi_pengadaan` nullable. Migrasi lokal **127.0.0.1/sipensa_rspi** sudah diterapkan; ketiga kolom tersebut sebelumnya sudah nullable. Perbandingan sebelum/sesudah memastikan status sumber, semua keputusan web, audit, akun/izin, metadata lampiran dan `.env` tetap sama. Tidak ada perubahan data SIMRS, push GitHub atau deployment ke server lain. Setelah pull pada server yang sudah berjalan, jalankan migrasi pada petunjuk deployment di atas; jangan jalankan installer pada database yang sudah terisi.
+
+Verifikasi 7 Desember 2026: **330 pemeriksaan integrasi/API/browser**, **34 pemeriksaan pelaksanaan tanpa anggaran/migrasi**, **62 pemeriksaan regresi sinkronisasi**, **176 pemeriksaan PDF/QR independen**, **8 pemeriksaan PDF laporan**, **3 kasus layout panjang** dan **2 pemeriksaan identitas** lulus. Browser diuji pada desktop 1440×1050, tablet 820×1180 dan HP 390×844; alur lengkap penolakan sampai upload BAST dan Selesai diuji pada desktop/HP. Mencakup akun dengan masing-masing izin, penolakan akses langsung tanpa izin, form close-only tanpa JavaScript, NULL versus nol, versi usang, penutupan tanpa BAST, penguncian setelah selesai, pemeliharaan keputusan PJ/Keuangan, serta migrasi legacy yang idempoten. Semua penulisan pengujian terbatas pada dua database uji lokal; sumber asli hanya dibaca. Screenshot dan PDF contoh berada di `tests/artifacts` yang diabaikan Git.
+
+### SPSDP-37 — metode, estimasi selesai dan pemantauan keterlambatan
+
+Acuan: [SPSDP-37](https://pelitainsani.atlassian.net/browse/SPSDP-37), dibaca 7 Desember 2026; tidak ada komentar tambahan. Jenis pelaksanaan dipisahkan dari status sehingga metode penanganan tetap tersimpan setelah Selesai. Pilihan metode mengikuti keputusan Keuangan: Pembelian / Pengadaan atau Pengerjaan / Jasa untuk persetujuan penuh/sebagian, dan otomatis Perbaikan / Penggantian Unit RS untuk penolakan. Pada penolakan, form tidak memuat input SPK/faktur dan realisasi; backend selalu menyimpan keduanya sebagai NULL, termasuk jika dikirim langsung melalui API. Catatan PJ tetap opsional dan keputusan PJ/Keuangan tidak ditimpa oleh pelaksanaan.
+
+Status penyelesaian hanya Belum Ditindaklanjuti, Sedang Diproses dan Selesai. Estimasi selesai boleh NULL pada status awal, wajib pada Sedang Diproses, serta tidak boleh mendahului tanggal pengajuan. Pengguna TINDAK_LANJUT_UPDATE dapat mengubah metode/estimasi sebelum ditutup. Pengguna yang hanya memiliki TINDAK_LANJUT_CLOSE dapat menyelesaikan pekerjaan, tetapi tidak mengubah metode atau estimasi yang telah disimpan. Penutupan tetap memerlukan catatan pelaksanaan dan minimal satu foto BAST; pada persetujuan anggaran, SPK dan realisasi juga tetap wajib. Semua mutasi memeriksa versi terbaru dan pekerjaan Selesai terkunci.
+
+Tanggal selesai tidak menerima input dari pengguna. Backend mengisi waktu server saat penutupan dan UI menampilkannya sebagai teks baca-saja. Badge merah Melewati Estimasi muncul pada Daftar Pengajuan dan antrean Dashboard bila status Sedang Diproses serta tanggal database WEB sudah melewati estimasi; jatuh tempo hari ini, estimasi kosong dan pekerjaan Selesai tidak ditandai. Zona waktu sesi database tetap +08:00.
+
+Cetak PDF menampilkan metode, estimasi dan tanggal selesai pada bagian 3. Realisasi Pelaksanaan dengan format kalender dd/mm/yyyy. Laporan Pengadaan menyediakan filter Jenis pelaksanaan dan kolom metode/estimasi/tanggal selesai, digabung AND dengan filter sebelumnya. Link PDF/XLSX mempertahankan filter. XLSX kini memiliki 16 kolom A:P; tiga kolom tracking ditambahkan pada N:P sehingga posisi estimasi/pagu/realisasi J/L/M tetap sama. PDF laporan memuat tracking dalam kolom Progres; seluruh nomor pengajuan dan total mengikuti data terfilter yang sama.
+
+Migrasi `bin/migrate-execution-tracking.php` hanya bekerja pada database WEB loopback berawalan sipensa_. Migrasi memakai ENUM transisi sebelum konversi data, transaksi untuk pemetaan, lalu ENUM akhir; charset utf8mb4 dan optimistic locking dipertahankan. Status lama On Proses Pembelian, On Proses Pengerjaan dan Perbaikan / Penggantian Unit RS menjadi Sedang Diproses dengan metode yang sesuai. Estimasi lama dibiarkan NULL agar tidak mengarang tenggat. Untuk riwayat Selesai, metode dan waktu selesai hanya dipulihkan jika audit penutupan/progres memberikan bukti yang sesuai; informasi yang tidak tersedia tetap NULL. Konflik status/metode menghentikan konversi data, dan migrasi yang terputus dapat dilanjutkan dari ENUM transisi. Pengulangan tidak menggandakan perubahan versi atau mengisi ulang tanggal selesai.
+
+Schema lokal 127.0.0.1/sipensa_rspi sudah diperiksa siap. Pemeriksaan `--apply` terakhir bersifat idempoten (schema_changed=false, rows_updated=0), diikuti `--check` tanpa perubahan yang tersisa. Perbandingan sebelum/sesudah memverifikasi kolom tracking/revisi sesuai pemetaan dan mempertahankan keputusan, audit, akun/izin, lampiran, konfigurasi .env dan status sumber. Tidak ada push GitHub, deployment ke 192.168.1.108 atau penulisan ke SIMRS oleh pengerjaan ini. Setelah pull di server tujuan, jalankan migrasi tracking dari folder proyek; jangan menjalankan installer pada database yang telah berisi data.
+
+Verifikasi 7 Desember 2026: 354 pemeriksaan integrasi/API/browser, 59 pemeriksaan tracking/migrasi/hak akses, 34 pemeriksaan regresi tanpa anggaran, 62 pemeriksaan sinkronisasi, 178 pemeriksaan PDF/QR independen, 13 pemeriksaan PDF laporan, 3 kasus layout maksimum dan 2 pemeriksaan identitas lulus. Browser diuji pada desktop 1440×1050, tablet 820×1180 dan HP 390×844. Mencakup tanggal minimum dan kewajiban estimasi, rescheduling, versi usang, timestamp otomatis, larangan pemalsuan tanggal selesai, izin update/close terpisah, batas overdue, filter gabungan dan kesesuaian XML XLSX/PDF dengan API, migrasi data aktif/selesai/riwayat tidak tersedia, konflik, pemulihan migrasi parsial dan pengulangan idempoten. Seluruh penulisan pengujian dibatasi ke sipensa_test_web dan sipensa_test_simrs. Screenshot dan contoh ekspor tersedia pada tests/artifacts yang diabaikan Git.

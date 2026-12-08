@@ -8,6 +8,7 @@ const artifacts=path.join(root,'tests/artifacts');mkdirSync(artifacts,{recursive
 const env={...process.env,WEB_DB_HOST:'127.0.0.1',WEB_DB_NAME:'sipensa_test_web',WEB_DB_USER:'root',WEB_DB_PASS:'',SIMRS_DB_HOST:'127.0.0.1',SIMRS_DB_NAME:'sipensa_test_simrs',SIMRS_DB_USER:'root',SIMRS_DB_PASS:'',SIMRS_SYNC_ENABLED:'0',SESSION_PATH:path.join(artifacts,'sessions'),STORAGE_PATH:path.join(artifacts,'storage')};
 const configuration=spawnSync(php,[path.join(root,'tests/config-isolation.php')],{env,encoding:'utf8',windowsHide:true});if(configuration.error)throw configuration.error;if(configuration.status!==0)throw new Error(configuration.stdout+configuration.stderr);console.log(configuration.stdout.trim());
 const syncFile=path.join(artifacts,'sync-enabled');if(existsSync(syncFile))unlinkSync(syncFile);
+const testDate=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
 let count=0;function check(ok,msg){if(!ok)throw new Error(msg);count++;console.log('PASS '+msg);}
 function control(action,...args){const p=spawnSync(php,[path.join(root,'tests/control.php'),action,...args],{env,encoding:'utf8',windowsHide:true});if(p.status!==0)throw new Error(p.stdout+p.stderr);return p.stdout;}
 const setup=spawnSync(php,[path.join(root,'tests/setup.php')],{env,encoding:'utf8',windowsHide:true});if(setup.error)throw setup.error;if(!setup.stdout.includes('TEST_FIXTURES_READY'))throw new Error(setup.stdout+setup.stderr);
@@ -22,7 +23,13 @@ function unzip(bytes){const files={};let off=0;while(bytes.readUInt32LE(off)===0
 async function version(client,id='QA-001'){return (await client.call('pengajuan/'+id)).data.tindak_lanjut.version;}
 async function patch(client,id,action,body){return client.call('pengajuan/'+id+'/'+action,action==='validasi-keuangan'?'POST':'PATCH',{version:await version(client,id),...body});}
 async function stageVisible(client,id){const response=await fetch(base+'index.php?view=detail&id='+encodeURIComponent(id),{headers:{Cookie:client.cookie}});if(!response.ok)throw new Error('Detail page failed '+response.status);return (await response.text()).includes('id="execution-stage"');}
-function pdfText(bytes){let text='';for(const stream of bytes.toString('latin1').matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)){try{text+=inflateSync(Buffer.from(stream[1],'latin1')).toString('latin1');}catch{text+=stream[1];}}return text;}
+function pdfText(bytes){
+ // Read exact stream lengths: a compressed payload can itself end in CR,
+ // which a newline-delimited regex would incorrectly remove before inflate.
+ const raw=bytes.toString('latin1'),streams=/\/Length\s+(\d+)\b(?:(?!endobj)[\s\S])*?stream\r?\n/g;let text='',match;
+ while((match=streams.exec(raw))){const start=match.index+match[0].length,end=start+Number(match[1]),data=bytes.subarray(start,end);try{text+=inflateSync(data).toString('latin1');}catch{text+=data.toString('latin1');}streams.lastIndex=end;}
+ return text;
+}
 async function letter(client,id,name,api=false){const response=await fetch(base+(api?'api.php/v1/pengajuan/'+id+'/cetak':'index.php?view=detail&id='+id+'&export=pdf'),{headers:{Cookie:client.cookie}});const bytes=Buffer.from(await response.arrayBuffer());check(response.ok&&bytes.subarray(0,5).toString()==='%PDF-'&&response.headers.get('content-disposition')?.includes('inline')&&response.headers.get('cache-control')?.includes('no-store'),'formal PDF downloads privately: '+name);writeFileSync(path.join(artifacts,'letter-'+name+'.pdf'),bytes);return {bytes,text:pdfText(bytes)};}
 try{
  for(let i=0;i<80;i++){try{if((await fetch(base)).ok)break;}catch{}await pause(100);}
@@ -42,25 +49,28 @@ try{
  check((await admin.call('pengajuan?from=2026-02-30')).status===422,'invalid calendar date rejected');
  check((await admin.call('pengajuan/QA-001/verifikasi-pj','PATCH',{version:0,status_proses:'Cek Teknis',catatan_pj:'Tes'},false)).status===419,'mutation requires CSRF');
  const viewer=new Client();await viewer.login('viewer');check((await viewer.call('pengajuan/QA-001/verifikasi-pj','PATCH',{version:0,status_proses:'Cek Teknis',catatan_pj:'Tes'})).status===403,'viewer cannot verify via direct API');
- check((await patch(admin,'QA-001','validasi-keuangan',{status_validasi:'Disetujui Keuangan',jumlah_disetujui:'2',anggaran_disetujui:'9000000',catatan:'Premature'})).status===422,'finance rejected before PJ approval');
- check((await patch(admin,'QA-001','verifikasi-pj',{status_proses:'Cek Teknis',catatan_pj:'Perlu pemeriksaan pompa.'})).success,'technical survey state saved locally');
- const technicalLetter=await letter(admin,'QA-001','technical',true);check(technicalLetter.text.includes('Cek Teknis')&&technicalLetter.text.includes('Perlu pemeriksaan pompa.')&&!technicalLetter.text.includes('Belum Diverifikasi'),'technical check prints recorded PJ decision and note');
- check((await patch(admin,'QA-001','verifikasi-pj',{status_proses:'Disetujui PJ',catatan_pj:'Disetujui.'})).status===409,'final PJ decision blocked with live sync disabled');
- let state=JSON.parse(control('check'));check(state.source_status==='Proses Pengajuan'&&state.local_status==='Cek Teknis','blocked sync does not change either final status');
- check((await admin.call('pengajuan/QA-001/verifikasi-pj','PATCH',{version:0,status_proses:'Cek Teknis',catatan_pj:'Stale'})).status===409,'stale form cannot overwrite newer changes');
+ check((await viewer.call('pengajuan/QA-001/validasi-keuangan','POST',{version:0,status_validasi:'Disetujui Keuangan',jumlah_disetujui:'2',anggaran_disetujui:'9000000',catatan:'Tanpa izin'})).status===403,'user without finance action cannot trigger synchronization');
  const finance=new Client();await finance.login('finance');check((await finance.call('pengajuan')).data.total===0,'approved-only user sees no unapproved requests');check((await finance.call('pengajuan/QA-001')).status===403,'approved-only scope applies to direct detail URL');
  check((await finance.call('pengajuan/QA-001/cetak')).status===403,'approved-only scope also applies to PDF endpoint');
- control('enable-sync');control('block-source-update');
- const failedSync=await patch(admin,'QA-001','verifikasi-pj',{status_proses:'Disetujui PJ',catatan_pj:'Penggantian pompa disetujui.'});
- check(failedSync.status===503&&failedSync.message.includes('Keputusan PJ belum disimpan'),'source update failure gives an actionable error without claiming success');
- state=JSON.parse(control('check'));check(state.source_status==='Proses Pengajuan'&&state.local_status==='Cek Teknis'&&Number(state.audit_count)===1,'failed source update rolls back local final decision and its audit');
+ check((await patch(admin,'QA-001','validasi-keuangan',{status_validasi:'Disetujui Keuangan',jumlah_disetujui:'2',anggaran_disetujui:'9000000',catatan:'Premature'})).status===422,'finance rejected before PJ approval');
+ control('block-source-update');
+ check((await patch(admin,'QA-001','verifikasi-pj',{status_proses:'Cek Teknis',catatan_pj:'Perlu pemeriksaan pompa.'})).success,'technical survey state saved locally');
+ const technicalLetter=await letter(admin,'QA-001','technical',true);check(technicalLetter.text.includes('Cek Teknis')&&technicalLetter.text.includes('Perlu pemeriksaan pompa.')&&!technicalLetter.text.includes('Belum Diverifikasi'),'technical check prints recorded PJ decision and note');
+ check((await patch(admin,'QA-001','verifikasi-pj',{status_proses:'Disetujui PJ',catatan_pj:'Penggantian pompa disetujui.'})).success,'PJ approval works locally with SIMRS sync disabled and source UPDATE blocked');
+ let state=JSON.parse(control('check'));check(state.source_status==='Proses Pengajuan'&&state.local_status==='Disetujui PJ','PJ approval leaves SIMRS pending until finance validation');
+ check((await admin.call('pengajuan/QA-001/verifikasi-pj','PATCH',{version:0,status_proses:'Cek Teknis',catatan_pj:'Stale'})).status===409,'stale form cannot overwrite newer changes');
+ check((await patch(admin,'QA-001','validasi-keuangan',{status_validasi:'Disetujui Sebagian',jumlah_disetujui:'1',anggaran_disetujui:'5000000.25',catatan:'Menunggu aktivasi'})).status===409,'finance decision is blocked when SIMRS synchronization is disabled');
+ control('enable-sync');
+ const failedSync=await patch(admin,'QA-001','validasi-keuangan',{status_validasi:'Disetujui Sebagian',jumlah_disetujui:'1',anggaran_disetujui:'5000000.25',catatan:'Anggaran untuk satu unit.'});
+ check(failedSync.status===503&&failedSync.message.includes('Keputusan Keuangan belum disimpan'),'finance source update failure gives an actionable error without claiming success');
+ state=JSON.parse(control('check'));check(state.source_status==='Proses Pengajuan'&&state.local_status==='Disetujui PJ'&&Number(state.audit_count)===2&&Number(state.finance_count)===0,'failed sync preserves PJ approval and rolls back finance decision and audit');
  const journalFailure=JSON.parse(control('sync-failures'));check(journalFailure.failed_jobs===1&&journalFailure.pending_jobs===0,'failed sync is journaled and does not block a safe retry');
- control('allow-source-update');check((await patch(admin,'QA-001','verifikasi-pj',{status_proses:'Disetujui PJ',catatan_pj:'Penggantian pompa disetujui.'})).success,'PJ decision synchronizes to ISOLATED source database');
- state=JSON.parse(control('check'));check(state.source_status==='Disetujui'&&state.local_status==='Disetujui PJ','source and local decision agree');
+ control('allow-source-update');
+ state=JSON.parse(control('check'));check(state.source_status==='Proses Pengajuan'&&state.local_status==='Disetujui PJ','source remains pending while PJ approval is already available to finance');
  check(!(await stageVisible(admin,'QA-001')),'PJ approval alone does not render stage 03');
  check((await finance.call('pengajuan?pj=Ditolak%20PJ')).data.total===1,'approved-only scope overrides user-supplied filter');
  check((await patch(admin,'QA-001','validasi-keuangan',{status_validasi:'Disetujui Sebagian',jumlah_disetujui:'3',anggaran_disetujui:'5000000',catatan:'Test'})).status===422,'approved quantity cannot exceed request quantity');
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pengerjaan',nilai_realisasi:'0',no_referensi_pengadaan:'QA-SPK',catatan_tindak_lanjut:'Test'})).status===422,'execution blocked until finance approval');
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pengerjaan / Jasa',estimasi_selesai:testDate,nilai_realisasi:'0',no_referensi_pengadaan:'QA-SPK',catatan_tindak_lanjut:'Test'})).status===422,'execution blocked until finance approval');
  const image=readFileSync(path.join(artifacts,'upload.png'));
  async function upload(kind,bytes=image,type='image/png',id='QA-001'){const body=new FormData();body.set('version',String(await version(admin,id)));body.set('jenis_lampiran',kind);body.set('foto',new Blob([bytes],{type}),'foto.png');body.set('keterangan_gambar','Dokumentasi uji');return admin.call('pengajuan/'+id+'/lampiran','POST',body);}
  check((await upload('BUKTI_SERAH_TERIMA')).status===422,'BAST upload is blocked before a financial decision');
@@ -69,23 +79,24 @@ try{
  let up=await upload('SURVEI_TEKNIS');check(up.success,'survey image is validated and re-encoded '+(up.message??''));
  let detail=(await admin.call('pengajuan/QA-001')).data;const surveyId=detail.lampiran[0].id_lampiran;
  check((await patch(admin,'QA-001','validasi-keuangan',{status_validasi:'Disetujui Sebagian',jumlah_disetujui:'1',anggaran_disetujui:'5000000.25',catatan:'Anggaran untuk satu unit.'})).success,'partial financial approval preserves decimal amount');
+ check(JSON.parse(control('source-state','QA-001')).status==='Disetujui','partial financial approval synchronizes Disetujui to SIMRS');
  check((await admin.call('pengajuan/QA-001')).data.tahap_pelaksanaan_terbuka&&await stageVisible(admin,'QA-001'),'partial financial approval opens stage 03 for an authorized user');
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pembelian',no_referensi_pengadaan:'',nilai_realisasi:'',catatan_tindak_lanjut:''})).success,'running purchase can be saved with all three optional fields blank');
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pembelian / Pengadaan',estimasi_selesai:testDate,no_referensi_pengadaan:'',nilai_realisasi:'',catatan_tindak_lanjut:''})).success,'running purchase can be saved with all three optional fields blank');
  let nullableState=JSON.parse(control('progress-state'));check(nullableState.no_referensi_pengadaan===null&&nullableState.nilai_realisasi===null&&nullableState.catatan_tindak_lanjut===null,'blank purchase fields are persisted as SQL NULL rather than zero or empty strings');
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pengerjaan',no_referensi_pengadaan:null,nilai_realisasi:null,catatan_tindak_lanjut:null})).success,'running work accepts explicit JSON null values');
- let nullableDetail=(await admin.call('pengajuan/QA-001')).data;check(nullableDetail.tindak_lanjut.nilai_realisasi===null&&nullableDetail.logs[0].catatan_log.includes('On Proses Pengerjaan'),'nullable progress remains auditable without requiring an execution note');
- for(const badValue of ['-1','bukan-angka','1.234'])check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pengerjaan',nilai_realisasi:badValue})).status===422,'nonempty invalid realization is rejected: '+badValue);
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pembelian',no_referensi_pengadaan:'x'.repeat(101)})).status===422,'optional reference still enforces its length limit');
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pembelian',catatan_tindak_lanjut:'x'.repeat(256)})).status===422,'optional execution note still enforces its length limit');
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pengerjaan / Jasa',estimasi_selesai:testDate,no_referensi_pengadaan:null,nilai_realisasi:null,catatan_tindak_lanjut:null})).success,'running work accepts explicit JSON null values');
+ let nullableDetail=(await admin.call('pengajuan/QA-001')).data;check(nullableDetail.tindak_lanjut.nilai_realisasi===null&&nullableDetail.logs[0].catatan_log.includes('Sedang Diproses'),'nullable progress remains auditable without requiring an execution note');
+ for(const badValue of ['-1','bukan-angka','1.234'])check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pengerjaan / Jasa',estimasi_selesai:testDate,nilai_realisasi:badValue})).status===422,'nonempty invalid realization is rejected: '+badValue);
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pembelian / Pengadaan',estimasi_selesai:testDate,no_referensi_pengadaan:'x'.repeat(101)})).status===422,'optional reference still enforces its length limit');
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pembelian / Pengadaan',estimasi_selesai:testDate,catatan_tindak_lanjut:'x'.repeat(256)})).status===422,'optional execution note still enforces its length limit');
  const nullReportHtml=await(await fetch(base+'index.php?view=laporan&q=QA-001',{headers:{Cookie:admin.cookie}})).text();check(/<td class="numeric">—<\/td>/.test(nullReportHtml),'report displays an unfilled realization as a dash');
  let nullBook=unzip(Buffer.from(await(await fetch(base+'index.php?view=laporan&q=QA-001&export=xlsx',{headers:{Cookie:admin.cookie}})).arrayBuffer()));check(/<c r="M3" t="inlineStr"><is><t[^>]*><\/t><\/is><\/c>/.test(nullBook['xl/worksheets/sheet1.xml']),'XLSX leaves an unfilled realization cell empty');
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pengerjaan',nilai_realisasi:'0'})).success,'a deliberately entered zero realization is accepted');
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pengerjaan / Jasa',estimasi_selesai:testDate,nilai_realisasi:'0'})).success,'a deliberately entered zero realization is accepted');
  nullableState=JSON.parse(control('progress-state'));check(nullableState.nilai_realisasi!==null&&Number(nullableState.nilai_realisasi)===0,'explicit zero remains numeric zero in the database');
  let zeroBook=unzip(Buffer.from(await(await fetch(base+'index.php?view=laporan&q=QA-001&export=xlsx',{headers:{Cookie:admin.cookie}})).arrayBuffer()));check(zeroBook['xl/worksheets/sheet1.xml'].includes('<c r="M3"><v>0</v></c>'),'XLSX distinguishes a deliberately entered zero from NULL');
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pengerjaan',no_referensi_pengadaan:'SPK/SEMENTARA',nilai_realisasi:'125000.50',catatan_tindak_lanjut:'Catatan sementara.'})).success,'optional fields can be filled on a later running update');
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pembelian'})).success,'status-only PATCH can update the running phase');
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pengerjaan / Jasa',estimasi_selesai:testDate,no_referensi_pengadaan:'SPK/SEMENTARA',nilai_realisasi:'125000.50',catatan_tindak_lanjut:'Catatan sementara.'})).success,'optional fields can be filled on a later running update');
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses'})).success,'status-only PATCH preserves the method, estimate and existing running fields');
  nullableState=JSON.parse(control('progress-state'));check(nullableState.no_referensi_pengadaan==='SPK/SEMENTARA'&&Number(nullableState.nilai_realisasi)===125000.5&&nullableState.catatan_tindak_lanjut==='Catatan sementara.','omitted PATCH fields preserve previously entered values');
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pengerjaan',no_referensi_pengadaan:'  ',nilai_realisasi:'  ',catatan_tindak_lanjut:'  '})).success,'explicit whitespace clears optional fields while the work is running');
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pengerjaan / Jasa',estimasi_selesai:testDate,no_referensi_pengadaan:'  ',nilai_realisasi:'  ',catatan_tindak_lanjut:'  '})).success,'explicit whitespace clears optional fields while the work is running');
  nullableState=JSON.parse(control('progress-state'));check(nullableState.no_referensi_pengadaan===null&&nullableState.nilai_realisasi===null&&nullableState.catatan_tindak_lanjut===null,'cleared running fields are stored as NULL');
  check(!(await stageVisible(viewer,'QA-001'))&&!(await stageVisible(finance,'QA-001')),'financial approval does not grant stage 03 to users without execution permissions');
  const execution=new Client();await execution.login('execution');
@@ -97,7 +108,7 @@ try{
  check((await upload('SURVEI_TEKNIS')).status===422,'survey attachments locked after financial validation');
  detail=(await viewer.call('pengajuan/QA-001')).data;check(detail.validasi_keuangan===null&&!JSON.stringify(detail).includes('5000000.25'),'finance details redacted for viewer');
  check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Selesai',nilai_realisasi:'4800000.10',no_referensi_pengadaan:'SPK/QA/001',catatan_tindak_lanjut:'Selesai'})).status===422,'cannot close without handover image');
- check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'On Proses Pengerjaan',nilai_realisasi:'4800000.10',no_referensi_pengadaan:'SPK/QA/001',catatan_tindak_lanjut:'Pemasangan pompa sedang berlangsung.'})).success,'execution reference and actual cost saved');
+ check((await patch(admin,'QA-001','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Pengerjaan / Jasa',estimasi_selesai:testDate,nilai_realisasi:'4800000.10',no_referensi_pengadaan:'SPK/QA/001',catatan_tindak_lanjut:'Pemasangan pompa sedang berlangsung.'})).success,'execution reference and actual cost saved');
  check((await upload('BUKTI_SERAH_TERIMA')).success,'handover photo uploaded');
  detail=(await admin.call('pengajuan/QA-001')).data;const bastId=detail.lampiran.find(a=>a.jenis_lampiran==='BUKTI_SERAH_TERIMA').id_lampiran;
  for(const missingField of ['no_referensi_pengadaan','nilai_realisasi','catatan_tindak_lanjut']){const closeInput={status_tindak_lanjut:'Selesai',no_referensi_pengadaan:'SPK/QA/001',nilai_realisasi:'4800000.10',catatan_tindak_lanjut:'Siap ditutup.',[missingField]:''};check((await patch(admin,'QA-001','tindak-lanjut',closeInput)).status===422,'closure still requires completed '+missingField+' after BAST is uploaded');}
@@ -127,13 +138,13 @@ try{
  const xlsx=unzip(bytes);check(Object.keys(xlsx).length===6&&xlsx['xl/worksheets/sheet1.xml'].includes('5000000.25')&&xlsx['xl/worksheets/sheet1.xml'].includes('4800000.1'),'XLSX contains financial totals and valid worksheet package');
  const workbookSheet=xlsx['xl/worksheets/sheet1.xml'];
  check(xlsx['xl/workbook.xml'].includes('sheet name="Rekapitulasi Pengadaan"')&&workbookSheet.includes('<t xml:space="preserve">Rekapitulasi Pengadaan</t>')&&!/pemeliharaan/i.test(Object.values(xlsx).join(' ')),'XLSX sheet name and first-row report title use procurement wording');
- check(workbookSheet.includes('mergeCell ref="A1:M1"')&&workbookSheet.includes('autoFilter ref="A2:M6"')&&workbookSheet.includes('topLeftCell="A3"')&&workbookSheet.includes('dimension ref="A1:M7"'),'XLSX title row preserves table filtering, freeze panes and worksheet dimensions');
+ check(workbookSheet.includes('mergeCell ref="A1:P1"')&&workbookSheet.includes('autoFilter ref="A2:P6"')&&workbookSheet.includes('topLeftCell="A3"')&&workbookSheet.includes('dimension ref="A1:P7"'),'XLSX title row preserves table filtering, freeze panes and worksheet dimensions');
  check(['J7','L7','M7'].every((cell,i)=>Number(workbookSheet.match(new RegExp('<c r="'+cell+'"[^>]*><v>([^<]+)</v>'))?.[1])===[report.totals.estimate,report.totals.budget,report.totals.actual][i]),'XLSX totals match report aggregates after the title row is inserted');
  res=await fetch(base+'index.php?view=laporan&export=pdf',{headers:{Cookie:admin.cookie}});bytes=Buffer.from(await res.arrayBuffer());check(res.ok&&bytes.subarray(0,5).toString()==='%PDF-'&&bytes.length>1500,'PDF download rendered by bundled TCPDF');writeFileSync(path.join(artifacts,'rekap.pdf'),bytes);
  check(/Rekapitulasi_Pengadaan_\d{4}-\d{2}\.pdf/.test(res.headers.get('content-disposition'))&&pdfText(bytes).includes('Rekapitulasi Pengadaan')&&!/pemeliharaan/i.test(pdfText(bytes)),'PDF heading and download filename use procurement wording');
  const apiBookResponse=await fetch(base+'api.php/v1/laporan/rekapitulasi?export=xlsx',{headers:{Cookie:admin.cookie}});check(apiBookResponse.ok&&apiBookResponse.headers.get('content-disposition')===spreadsheetName,'API and HTML report exports use the same filename');
  const emptyBook=unzip(Buffer.from(await(await fetch(base+'index.php?view=laporan&q=NO-SOURCE-RECORD&export=xlsx',{headers:{Cookie:admin.cookie}})).arrayBuffer()))['xl/worksheets/sheet1.xml'];
- check(emptyBook.includes('Rekapitulasi Pengadaan')&&emptyBook.includes('autoFilter ref="A2:M2"')&&emptyBook.includes('dimension ref="A1:M3"')&&!emptyBook.includes('QA-001'),'empty XLSX retains report title, headers and zero totals without transaction rows');
+ check(emptyBook.includes('Rekapitulasi Pengadaan')&&emptyBook.includes('autoFilter ref="A2:P2"')&&emptyBook.includes('dimension ref="A1:P3"')&&!emptyBook.includes('QA-001'),'empty XLSX retains report title, headers and zero totals without transaction rows');
  for(const [range,suffix] of [
   ['from=2026-11-15&to=2026-12-04','2026-11-15_sd_2026-12-04'],['from=2026-12-04&to=2026-12-05','2026-12-04_sd_2026-12-05'],
   ['from=2026-12-01&to=','Mulai_2026-12-01'],['from=&to=2026-12-04','Sampai_2026-12-04'],['from=&to=','Semua_Periode']
@@ -166,31 +177,54 @@ try{
  check(filteredBook.includes('QA-001')&&filteredBook.includes('QA-004')&&!filteredBook.includes('QA-002')&&!filteredBook.includes('QA-003')&&filteredBook.includes('<v>16000000</v>')&&filteredBook.includes('<v>5000000.25</v>')&&filteredBook.includes('<v>4800000.1</v>'),'XLSX uses combined filters for transaction rows and totals');
  const filteredPdf=Buffer.from(await(await fetch(base+'index.php?view=laporan&'+combined+'&export=pdf',{headers:{Cookie:admin.cookie}})).arrayBuffer());
  writeFileSync(path.join(artifacts,'rekap-filtered.pdf'),filteredPdf);writeFileSync(path.join(artifacts,'report-filtered-expected.json'),JSON.stringify({ids:filtered.rows.map(r=>r.no_pengajuan),totals:filtered.totals}));
- let pdfContent='';for(const stream of filteredPdf.toString('latin1').matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)){try{pdfContent+=inflateSync(Buffer.from(stream[1],'latin1')).toString('latin1');}catch{pdfContent+=stream[1];}}
+ const pdfContent=pdfText(filteredPdf);
  check(pdfContent.includes('QA-001')&&pdfContent.includes('QA-004')&&!pdfContent.includes('QA-002')&&!pdfContent.includes('QA-003')&&pdfContent.includes('16.000.000')&&pdfContent.includes('5.000.000,25')&&pdfContent.includes('4.800.000,10'),'PDF uses combined filters for transaction rows and all totals');
  const save={id_user:1,nik:'QA001',nama_tampilan:'Penguji Admin',username:'admin',keterangan_jabatan:'Administrator',is_active:'1',permissions:[]};check((await admin.call('users','POST',save)).status===422,'last administrator cannot remove own management permission');
  control('revoke');check((await viewer.call('pengajuan/QA-001')).status===403,'revoked permission takes effect without signing in again');check((await viewer.call('pengajuan/QA-001/cetak')).status===403,'revoked detail permission also blocks PDF immediately');control('deactivate');check((await viewer.call('auth/me')).status===401,'deactivation invalidates existing session');
- control('journal');const recovery=spawnSync(php,[path.join(root,'bin/reconcile.php'),'--apply'],{env,encoding:'utf8',windowsHide:true});check(recovery.status===0&&recovery.stdout.includes('recoverable'),'reconciliation recovers interrupted local finalize using source status');
- check((await admin.call('pengajuan/QA-004')).data.tindak_lanjut.status_proses==='Disetujui PJ','recovered job restores local PJ decision');
- check((await patch(admin,'QA-002','verifikasi-pj',{status_proses:'Ditolak PJ',catatan_pj:'Pengadaan belum diperlukan.'})).success,'PJ rejection synchronizes in isolated source');
+ check((await patch(admin,'QA-004','verifikasi-pj',{status_proses:'Disetujui PJ',catatan_pj:'Lampu disetujui PJ.'})).success,'another PJ decision is stored locally for later finance validation');
+ check((await patch(admin,'QA-002','verifikasi-pj',{status_proses:'Ditolak PJ',catatan_pj:'Pengadaan belum diperlukan.'})).success,'PJ rejection is stored locally');
+ check(JSON.parse(control('source-state','QA-002')).status==='Proses Pengajuan','PJ rejection does not update SIMRS');
  const rejectedPjLetter=await letter(admin,'QA-002','pj-rejected');check(rejectedPjLetter.text.includes('Ditolak PJ')&&rejectedPjLetter.text.includes('Pengadaan belum diperlukan.'),'PJ rejection is represented as a recorded decision in the letter');
  check((await patch(admin,'QA-002','validasi-keuangan',{status_validasi:'Disetujui Keuangan',jumlah_disetujui:'4',anggaran_disetujui:'48000000',catatan:'Invalid'})).status===422,'finance cannot approve a rejected PJ request');
- check((await patch(admin,'QA-003','verifikasi-pj',{status_proses:'Disetujui PJ',catatan_pj:'Perbaikan AC disetujui.'})).success,'second PJ approval succeeds');
+ check((await patch(admin,'QA-003','verifikasi-pj',{status_proses:'Disetujui PJ',catatan_pj:null})).success,'PJ approval accepts an optional blank note');
+ check((await admin.call('pengajuan/QA-003')).data.tindak_lanjut.catatan_pj===null,'blank PJ note is persisted as SQL NULL');
  check((await patch(admin,'QA-003','validasi-keuangan',{status_validasi:'Ditolak Keuangan',jumlah_disetujui:'1',anggaran_disetujui:'100',catatan:'Invalid'})).status===422,'financial rejection cannot leave nonzero approved amount');
- check((await patch(admin,'QA-003','validasi-keuangan',{status_validasi:'Ditolak Keuangan',jumlah_disetujui:'0',anggaran_disetujui:'0',catatan:'Anggaran ditunda.'})).success,'financial rejection saved independently');
- const rejected=(await admin.call('pengajuan/QA-003')).data;check(!rejected.tahap_pelaksanaan_terbuka&&!(await stageVisible(admin,'QA-003'))&&!rejected.lampiran.some(a=>a.jenis_lampiran==='BUKTI_SERAH_TERIMA'),'financial rejection terminates the flow without rendering stage 03 or BAST');
- check((await upload('BUKTI_SERAH_TERIMA',image,'image/png','QA-003')).status===422,'rejected financial decision blocks BAST upload');
- check((await admin.call('pengajuan/QA-003/lampiran/'+legacyBastId,'DELETE',{version:await version(admin,'QA-003'),jenis_lampiran:'BUKTI_SERAH_TERIMA'})).status===422,'rejected financial decision blocks direct BAST deletion');
- check((await fetch(base+'file.php?id='+legacyBastId,{headers:{Cookie:admin.cookie}})).status===403,'rejected financial decision blocks direct BAST retrieval');
- check((await patch(admin,'QA-003','tindak-lanjut',{status_tindak_lanjut:'Selesai',nilai_realisasi:'0',no_referensi_pengadaan:'QA',catatan_tindak_lanjut:'Invalid'})).status===422,'rejected financial decision blocks direct closure');
- check((await admin.call('pengajuan/QA-003')).data.status==='Disetujui','financial rejection preserves source PJ approval');
- check((await patch(admin,'QA-003','tindak-lanjut',{status_tindak_lanjut:'On Proses Pembelian',nilai_realisasi:'0',no_referensi_pengadaan:'QA',catatan_tindak_lanjut:'Invalid'})).status===422,'financial rejection blocks execution');
+ check((await patch(admin,'QA-003','validasi-keuangan',{status_validasi:'Ditolak Keuangan',jumlah_disetujui:'0',anggaran_disetujui:'0',catatan:'pakai ac ex radiologi'})).success,'financial rejection saved independently');
+ const rejected=(await admin.call('pengajuan/QA-003')).data;check(rejected.tahap_pelaksanaan_terbuka&&rejected.pelaksanaan_tanpa_anggaran&&await stageVisible(admin,'QA-003')&&rejected.lampiran.some(a=>a.jenis_lampiran==='BUKTI_SERAH_TERIMA'),'financial rejection opens stage 03 and existing BAST');
+ check((await fetch(base+'file.php?id='+legacyBastId,{headers:{Cookie:admin.cookie}})).status===200,'financial rejection allows authorized direct BAST retrieval');
+ check((await admin.call('pengajuan/QA-003/lampiran/'+legacyBastId,'DELETE',{version:await version(admin,'QA-003'),jenis_lampiran:'BUKTI_SERAH_TERIMA'})).success,'financial rejection allows authorized BAST deletion before closure');
+ check((await patch(admin,'QA-003','tindak-lanjut',{status_tindak_lanjut:'Selesai',nilai_realisasi:null,no_referensi_pengadaan:null,catatan_tindak_lanjut:'Penggantian unit RS.'})).status===422,'nonbudget closure still requires handover evidence');
+ check((await admin.call('pengajuan/QA-003')).data.status==='Ditolak','financial rejection synchronizes Ditolak to SIMRS');
+ check((await patch(admin,'QA-003','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Perbaikan / Penggantian Unit RS',estimasi_selesai:testDate,nilai_realisasi:null,no_referensi_pengadaan:null,catatan_tindak_lanjut:''})).success,'rejected finance supports internal replacement with nullable purchase fields');
+ for(const permission of ['TINDAK_LANJUT_UPDATE','TINDAK_LANJUT_CLOSE','LAMPIRAN_BAST_VIEW','LAMPIRAN_BAST_UPLOAD']){
+  control('execution-permission',permission);const limited=(await execution.call('pengajuan/QA-003')).data;
+  check(limited.tahap_pelaksanaan_terbuka&&limited.pelaksanaan_tanpa_anggaran&&limited.validasi_keuangan===null&&await stageVisible(execution,'QA-003'),'rejected stage opens for '+permission+' without disclosing finance payload');
+  if(permission==='TINDAK_LANJUT_UPDATE'){
+   check((await patch(execution,'QA-003','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Perbaikan / Penggantian Unit RS',estimasi_selesai:testDate})).success,'execution user without finance-view can update nonbudget progress');
+   check((await patch(execution,'QA-003','tindak-lanjut',{status_tindak_lanjut:'Selesai',catatan_tindak_lanjut:'Test'})).status===403,'update-only permission cannot close nonbudget work');
+  }else check((await patch(execution,'QA-003','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Perbaikan / Penggantian Unit RS',estimasi_selesai:testDate})).status===403,'nonbudget update still requires UPDATE permission: '+permission);
+  if(permission==='TINDAK_LANJUT_CLOSE'){
+   const html=await(await fetch(base+'index.php?view=detail&id=QA-003',{headers:{Cookie:execution.cookie}})).text();
+   check(!html.includes('name="no_referensi_pengadaan"')&&!html.includes('name="nilai_realisasi"'),'close-only nonbudget HTML hides SPK and realization without JavaScript');
+  }
+ }
+ control('execution-permission','none');check(!(await stageVisible(execution,'QA-003')),'rejected stage is hidden after execution permissions are revoked');control('execution-permission','all');
+ check((await patch(finance,'QA-003','tindak-lanjut',{status_tindak_lanjut:'Sedang Diproses',jenis_pelaksanaan:'Perbaikan / Penggantian Unit RS',estimasi_selesai:testDate})).status===403,'finance permission alone cannot execute a rejected request');
  check((await patch(admin,'QA-004','validasi-keuangan',{status_validasi:'Disetujui Keuangan',jumlah_disetujui:'1',anggaran_disetujui:'7000000',catatan:'Invalid'})).status===422,'full financial approval requires entire requested quantity');
  check((await patch(admin,'QA-004','validasi-keuangan',{status_validasi:'Disetujui Keuangan',jumlah_disetujui:'2',anggaran_disetujui:'7000000',catatan:'Disetujui penuh.'})).success,'full financial approval saved');
+ check(JSON.parse(control('source-state','QA-004')).status==='Disetujui','full financial approval synchronizes Disetujui to SIMRS');
  check((await admin.call('pengajuan/QA-004')).data.tahap_pelaksanaan_terbuka&&await stageVisible(admin,'QA-004'),'full financial approval opens stage 03');
+ check((await patch(admin,'QA-004','tindak-lanjut',{status_tindak_lanjut:'Belum Ditindaklanjuti',jenis_pelaksanaan:'Pembelian / Pengadaan',estimasi_selesai:null})).success,'waiting work can retain a purchase method without an estimated date');
  check((await execution.call('pengajuan/QA-004')).data.tahap_pelaksanaan_terbuka&&await stageVisible(execution,'QA-004'),'execution user sees full-approved stage 03 without financial-view permission');
  const fullLetter=await letter(admin,'QA-004','full-approved');check(fullLetter.text.includes('Disetujui Keuangan')&&fullLetter.text.includes('7.000.000'),'full financial approval prints its recorded budget');
  const rejectedFinanceLetter=await letter(admin,'QA-003','finance-rejected');check(rejectedFinanceLetter.text.includes('Ditolak Keuangan')&&rejectedFinanceLetter.text.includes('Rp 0')&&!rejectedFinanceLetter.text.includes('BUKTI SERAH TERIMA'),'financial rejection prints zero budget without premature BAST');
+ for(const [type,id] of [['Pembelian / Pengadaan','QA-004'],['Pengerjaan / Jasa','QA-001'],['Perbaikan / Penggantian Unit RS','QA-003']]){
+  const result=(await admin.call('laporan/rekapitulasi?jenis_pelaksanaan='+encodeURIComponent(type))).data;
+  check(result.rows.length===1&&result.rows[0].no_pengajuan===id&&result.rows[0].tindak_lanjut.jenis_pelaksanaan===type,'report API filters the separate execution method '+type);
+ }
+ const combinedType=(await admin.call('laporan/rekapitulasi?jenis_pelaksanaan='+encodeURIComponent('Pembelian / Pengadaan')+'&departemen=RWIN&pemohon=QA002&pj=Disetujui%20PJ&urgensi=Biasa')).data;
+ check(combinedType.rows.length===1&&combinedType.rows[0].no_pengajuan==='QA-004'&&combinedType.totals.budget===7000000,'method filter combines with department, applicant, PJ and urgency for rows and totals');
+ check((await admin.call('laporan/rekapitulasi?jenis_pelaksanaan=Unknown')).status===422,'report API rejects an unknown execution method');
  check(Number(JSON.parse(control('password-default')).default)===0,'fresh schema defaults new accounts to no forced password change');
  control('legacy-password-default');
  const create={nik:'QA002',nama_tampilan:'Penguji Baru',username:'newuser',password:'12345',keterangan_jabatan:'Pemohon',is_active:'1',permissions:['PENGAJUAN_QUEUE_VIEW']};
@@ -240,13 +274,13 @@ try{
  await cdp('Runtime.enable');await cdp('Page.enable');await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1050,mobile:false,deviceScaleFactor:1});await navigate('index.php');await until("!!document.querySelector('#login-password')");await screenshot('login-desktop');
  await run("document.querySelector('[name=username]').value='admin';document.querySelector('[name=password]').value='Sipensa-Test-2026!';document.querySelector('.login-submit').click()");await until("!!document.querySelector('.stats-grid')");check(await run("document.querySelector('h1').textContent.includes('Gambaran')"),'browser login opens monitoring dashboard');await screenshot('dashboard-desktop');
  const workbookXmlCheck=parts=>parts.every(xml=>!new DOMParser().parseFromString(xml,'application/xml').querySelector('parsererror'));
- const workbookStylesCheck=(sheet,styles)=>{const xml=new DOMParser().parseFromString(sheet,'application/xml'),styleDoc=new DOMParser().parseFromString(styles,'application/xml');return xml.querySelector('row[r="2"]').children.length===13&&[...xml.querySelectorAll('c[s]')].every(c=>Number(c.getAttribute('s'))<styleDoc.querySelector('cellXfs').children.length);};
+ const workbookStylesCheck=(sheet,styles)=>{const xml=new DOMParser().parseFromString(sheet,'application/xml'),styleDoc=new DOMParser().parseFromString(styles,'application/xml');return xml.querySelector('row[r="2"]').children.length===16&&[...xml.querySelectorAll('c[s]')].every(c=>Number(c.getAttribute('s'))<styleDoc.querySelector('cellXfs').children.length);};
  check(await run('('+workbookXmlCheck.toString()+')('+JSON.stringify(Object.values(xlsx))+')'),'every workbook XML part parses without errors in an independent browser XML parser');
- check(await run('('+workbookStylesCheck.toString()+')('+JSON.stringify(workbookSheet)+','+JSON.stringify(xlsx['xl/styles.xml'])+')'),'XLSX keeps 13 column headers and valid title/header/total formatting references');
+ check(await run('('+workbookStylesCheck.toString()+')('+JSON.stringify(workbookSheet)+','+JSON.stringify(xlsx['xl/styles.xml'])+')'),'XLSX keeps 16 column headers and valid title/header/total formatting references');
  check(await run("!!document.querySelector('.sidebar-bottom p .app-credit')&&document.querySelector('.sidebar-bottom p').textContent.includes('Portal Internal Rumah Sakit')&&document.querySelector('.sidebar-bottom .app-credit').textContent==='Dibuat oleh 635.090125'&&!document.querySelector('footer .app-credit')"),'creator credit appears below Portal Internal Rumah Sakit in sidebar');
  for(const [device,width,height] of [['desktop',1440,1050],['mobile',390,844]]){
   await cdp('Emulation.setDeviceMetricsOverride',{width,height,mobile:device==='mobile',deviceScaleFactor:1});
-  for(const [id,visible,label] of [['QA-005',false,'pending'],['QA-003',false,'rejected'],['QA-004',true,'full-approved'],['QA-001',true,'partial-approved']]){
+ for(const [id,visible,label] of [['QA-005',false,'pending'],['QA-003',true,'rejected'],['QA-004',true,'full-approved'],['QA-001',true,'partial-approved']]){
    await navigate('index.php?view=detail&id='+id);check(await run("!!document.querySelector('#execution-stage')==="+visible),'stage 03 '+label+' is '+(visible?'visible':'absent')+' in '+device+' DOM');
    if(id==='QA-005'){
     check(await run("(()=>{const b=document.querySelector('.detail-status .print-request');return b?.textContent.includes('Cetak PDF')&&b.href.includes('id=QA-005')&&b.href.includes('export=pdf')&&b.target==='_blank'&&document.documentElement.scrollWidth<=innerWidth})()"),'print PDF button sits with detail statuses and fits '+device);
@@ -260,16 +294,21 @@ try{
  await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1050,mobile:false,deviceScaleFactor:1});
  for(const [device,id,width,height,finalValue] of [['desktop','QA-004',1440,1050,'4500000.65'],['mobile','QA-006',390,844,'3500000.10']]){
   await cdp('Emulation.setDeviceMetricsOverride',{width,height,mobile:device==='mobile',deviceScaleFactor:1});await navigate('index.php?view=detail&id='+id);
+  check(await run("(()=>{const f=document.querySelector('[data-progress-form]');return [...f.elements.status_tindak_lanjut.options].map(o=>o.value).join('|')==='Belum Ditindaklanjuti|Sedang Diproses|Selesai'&&[...f.elements.jenis_pelaksanaan.options].map(o=>o.value).join('|')==='Pembelian / Pengadaan|Pengerjaan / Jasa'&&f.elements.estimasi_selesai.type==='date'&&f.elements.estimasi_selesai.min==='"+testDate+"'&&!document.querySelector('input[name=tgl_selesai]')})()"),'approved execution separates method/status and constrains its estimate picker on '+device);
   check(await run("(()=>{const f=document.querySelector('[data-progress-form]');return !!f&&['no_referensi_pengadaan','nilai_realisasi','catatan_tindak_lanjut'].every(n=>!f.elements[n].required&&f.elements[n].value==='')})()"),'running fields start empty and optional on '+device);
   await run("document.querySelector('[data-progress-form]').requestSubmit()");await until("!!document.querySelector('.alert.success')");
-  let browserState=JSON.parse(control('progress-state',id));check(browserState.status_tindak_lanjut==='On Proses Pembelian'&&browserState.no_referensi_pengadaan===null&&browserState.nilai_realisasi===null&&browserState.catatan_tindak_lanjut===null,'blank HTML progress form persists NULL values on '+device);
+  let browserState=JSON.parse(control('progress-state',id));check(browserState.status_tindak_lanjut==='Belum Ditindaklanjuti'&&browserState.no_referensi_pengadaan===null&&browserState.nilai_realisasi===null&&browserState.catatan_tindak_lanjut===null,'blank HTML progress form persists NULL values on '+device);
   await run("(()=>{const s=document.querySelector('[name=status_tindak_lanjut]');s.value='Selesai';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
   check(await run("(()=>{const f=document.querySelector('[data-progress-form]');return ['no_referensi_pengadaan','nilai_realisasi','catatan_tindak_lanjut'].every(n=>f.elements[n].required)&&!f.checkValidity()})()"),'choosing Selesai requires completion fields on '+device);
-  await run("(()=>{const f=document.querySelector('[data-progress-form]');f.elements.status_tindak_lanjut.value='On Proses Pengerjaan';f.elements.status_tindak_lanjut.dispatchEvent(new Event('change',{bubbles:true}));})()");check(await run("document.querySelector('[data-progress-form]').checkValidity()"),'switching back to a running status restores optional fields on '+device);
+  await run("(()=>{const f=document.querySelector('[data-progress-form]');f.elements.status_tindak_lanjut.value='Sedang Diproses';f.elements.jenis_pelaksanaan.value='Pengerjaan / Jasa';f.elements.status_tindak_lanjut.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  check(await run("document.querySelector('[name=estimasi_selesai]').required&&!document.querySelector('[data-progress-form]').checkValidity()"),'processing requires an estimate in the browser on '+device);
+  await run("document.querySelector('[name=estimasi_selesai]').value='2026-11-30'");check(await run("document.querySelector('[name=estimasi_selesai]').validity.rangeUnderflow"),'browser rejects estimates before the request date on '+device);
+  await run("document.querySelector('[name=estimasi_selesai]').value='"+testDate+"'");check(await run("document.querySelector('[data-progress-form]').checkValidity()"),'valid estimate permits processing with optional running fields on '+device);
   await run("(()=>{const f=document.querySelector('[data-progress-form]');f.elements.no_referensi_pengadaan.value='SPK/SEMENTARA';f.elements.nilai_realisasi.value='100000';f.elements.catatan_tindak_lanjut.value='Pekerjaan sedang berjalan.';f.requestSubmit();})()");await until("!!document.querySelector('.alert.success')");
   check(await run("(()=>{const f=document.querySelector('[data-progress-form]');return f.elements.no_referensi_pengadaan.value==='SPK/SEMENTARA'&&f.elements.nilai_realisasi.value==='100000.00'&&f.elements.catatan_tindak_lanjut.value==='Pekerjaan sedang berjalan.'})()"),'saved running fields remain editable on '+device);
   await run("(()=>{const f=document.querySelector('[data-progress-form]');f.elements.status_tindak_lanjut.value='Selesai';f.elements.status_tindak_lanjut.dispatchEvent(new Event('change',{bubbles:true}));f.elements.no_referensi_pengadaan.value='SPK/FINAL/"+device+"';f.elements.nilai_realisasi.value='"+finalValue+"';f.elements.catatan_tindak_lanjut.value='Serah terima selesai '+"+JSON.stringify(device)+";f.requestSubmit();})()");await until("!!document.querySelector('.alert.success')");
   browserState=JSON.parse(control('progress-state',id));check(browserState.status_tindak_lanjut==='Selesai'&&browserState.no_referensi_pengadaan==='SPK/FINAL/'+device&&Number(browserState.nilai_realisasi)===Number(finalValue)&&browserState.catatan_tindak_lanjut==='Serah terima selesai '+device,'closure saves updated final details with handover evidence on '+device);
+  check(browserState.jenis_pelaksanaan==='Pengerjaan / Jasa'&&browserState.estimasi_selesai===testDate&&!!browserState.tgl_selesai&&await run("document.querySelector('#execution-stage').textContent.includes('Selesai pada:')&&!document.querySelector('input[name=tgl_selesai]')"),'closure preserves method/estimate and displays the automatic completion as read-only text on '+device);
   check(await run("!document.querySelector('[data-progress-form]')&&document.documentElement.scrollWidth<=innerWidth"),'closed work is locked and fits the '+device+' viewport');
   await run("document.querySelector('#execution-stage').scrollIntoView({block:'center'})");await screenshot('nullable-progress-completed-'+device);
  }
@@ -297,6 +336,56 @@ try{
   await run("document.querySelector('.filter-actions a').click()");await until("document.readyState==='complete'&&document.querySelector('[name=departemen]')?.value===''");
   check(await run("document.querySelector('[name=pemohon]').value===''&&document.querySelector('[name=urgensi]').value===''"),'Reset clears department, requester and other report filters on '+device);
  }
+ await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1050,mobile:false,deviceScaleFactor:1});
+ control('browser-finance-sync');
+ for(const [device,id,width,height,decision] of [['desktop','QA-007',1440,1050,'Disetujui Keuangan'],['mobile','QA-008',390,844,'Ditolak Keuangan'],['desktop','QA-009',1440,1050,'Ditolak Keuangan']]){
+  await cdp('Emulation.setDeviceMetricsOverride',{width,height,mobile:device==='mobile',deviceScaleFactor:1});await navigate('index.php?view=detail&id='+id);
+  check(await run("!document.querySelector('[name=catatan_pj]').required"),'PJ note is optional in the HTML form on '+device);
+  await run("(()=>{const f=document.querySelector('[name=action][value=pj]').form;f.elements.status_proses.value='Disetujui PJ';f.elements.catatan_pj.value='';f.requestSubmit()})()");await until("!!document.querySelector('[name=action][value=finance]')");
+  check(JSON.parse(control('source-state',id)).status==='Proses Pengajuan'&&await run("document.querySelector('.detail-status').textContent.includes('Proses Pengajuan')"),'HTML PJ approval leaves SIMRS pending on '+device);
+  const noBudget=decision==='Ditolak Keuangan';
+  await run("(()=>{const f=document.querySelector('[name=action][value=finance]').form;f.elements.status_validasi.value="+JSON.stringify(decision)+";f.elements.jumlah_disetujui.value='"+(noBudget?'0':'2')+"';f.elements.anggaran_disetujui.value='"+(noBudget?'0':'7000000.25')+"';f.elements.catatan.value='pakai ac ex radiologi';f.requestSubmit()})()");await until("!!document.querySelector('.alert.success')&&!document.querySelector('[name=action][value=finance]')");
+  check(JSON.parse(control('source-state',id)).status===(noBudget?'Ditolak':'Disetujui')&&await run("document.querySelector('.detail-status').textContent.includes('Disetujui PJ')&&document.documentElement.scrollWidth<=innerWidth"),'HTML finance '+decision+' updates SIMRS and preserves PJ decision on '+device);
+  await screenshot('finance-sync-'+device);
+  if(noBudget){
+   check(await run("(()=>{const f=document.querySelector('[data-progress-form]');return f?.dataset.nonbudget==='1'&&f.elements.jenis_pelaksanaan.value==='Perbaikan / Penggantian Unit RS'&&f.elements.status_tindak_lanjut.value==='Belum Ditindaklanjuti'&&['no_referensi_pengadaan','nilai_realisasi'].every(n=>!f.elements[n])})()"),'rejection opens internal replacement with optional purchase fields on '+device);
+   await run("(()=>{const f=document.querySelector('[data-progress-form]');f.elements.status_tindak_lanjut.value='Sedang Diproses';f.elements.status_tindak_lanjut.dispatchEvent(new Event('change',{bubbles:true}));f.elements.estimasi_selesai.value='"+testDate+"';f.requestSubmit()})()");await until("!!document.querySelector('.alert.success')");
+   let internalState=JSON.parse(control('progress-state',id));check(internalState.status_tindak_lanjut==='Sedang Diproses'&&internalState.jenis_pelaksanaan==='Perbaikan / Penggantian Unit RS'&&internalState.catatan_pj===null&&internalState.nilai_realisasi===null&&internalState.no_referensi_pengadaan===null,'internal replacement persists full status and SQL NULL values on '+device);
+   await run("(()=>{const f=document.querySelector('[data-progress-form]');f.elements.status_tindak_lanjut.value='Selesai';f.elements.status_tindak_lanjut.dispatchEvent(new Event('change',{bubbles:true}));f.elements.catatan_tindak_lanjut.value='Selesai memakai unit RS.';})()");
+   check(await run("(()=>{const f=document.querySelector('[data-progress-form]');return !f.elements.no_referensi_pengadaan&&!f.elements.nilai_realisasi&&f.checkValidity()})()"),'nonbudget closure allows blank SPK and realization in browser validation on '+device);
+   await run("document.querySelector('[data-progress-form]').requestSubmit()");await until("!!document.querySelector('.alert.danger')");
+   check(await run("document.querySelector('.alert.danger').textContent.includes('bukti serah terima')"),'HTML nonbudget closure still requires BAST on '+device);
+   const {root:domRoot}=await cdp('DOM.getDocument');const {nodeId:uploadNode}=await cdp('DOM.querySelector',{nodeId:domRoot.nodeId,selector:'#execution-stage input[type=file]'});
+   await cdp('DOM.setFileInputFiles',{nodeId:uploadNode,files:[path.join(artifacts,'upload.png')]});
+   await run("document.querySelector('#execution-stage input[type=file]').form.requestSubmit()");await until("!!document.querySelector('.alert.success')");
+   check(await run("!!document.querySelector('#execution-stage .gallery img')"),'handover upload is visible after financial rejection on '+device);
+   await run("(()=>{const f=document.querySelector('[data-progress-form]');f.elements.status_tindak_lanjut.value='Selesai';f.elements.status_tindak_lanjut.dispatchEvent(new Event('change',{bubbles:true}));f.elements.catatan_tindak_lanjut.value='Selesai memakai unit RS.';f.requestSubmit()})()");await until("!!document.querySelector('.alert.success')&&!document.querySelector('[data-progress-form]')");
+   internalState=JSON.parse(control('progress-state',id));check(internalState.status_tindak_lanjut==='Selesai'&&internalState.catatan_pj===null&&internalState.nilai_realisasi===null&&internalState.no_referensi_pengadaan===null&&JSON.parse(control('source-state',id)).status==='Ditolak','nonbudget HTML closure preserves NULL fields and rejected SIMRS status on '+device);
+   check(await run("!document.querySelector('#execution-stage input[type=file]')&&document.documentElement.scrollWidth<=innerWidth"),'completed nonbudget work locks uploads and fits '+device);
+   const nonbudgetLetter=await letter(admin,id,'nonbudget-completed-'+device);check(nonbudgetLetter.text.includes('Ditolak Keuangan')&&nonbudgetLetter.text.includes('BUKTI SERAH TERIMA')&&nonbudgetLetter.text.includes('Selesai memakai unit RS.'),'completed nonbudget PDF includes rejection, closure note and handover evidence on '+device);
+   await run("document.querySelector('#execution-stage').scrollIntoView({block:'center'})");await screenshot('nonbudget-completed-'+device);
+  }
+ }
+ await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1050,mobile:false,deviceScaleFactor:1});
+ control('tracking-overdue');
+ for(const [device,width,height] of [['desktop',1440,1050],['tablet',820,1180],['mobile',390,844]]){
+  await cdp('Emulation.setDeviceMetricsOverride',{width,height,mobile:device!=='desktop',deviceScaleFactor:1});
+  for(const view of ['pengajuan','monitoring']){
+   await navigate('index.php?view='+view+'&q=QA-01');
+   check(await run("(()=>{const rows=[...document.querySelectorAll('tbody tr')],find=id=>rows.find(r=>r.textContent.includes(id));return !!find('QA-010')&&[...find('QA-010').querySelectorAll('.badge.rose')].some(b=>b.textContent==='Melewati Estimasi')&&!find('QA-011')?.textContent.includes('Melewati Estimasi')&&!find('QA-012')?.textContent.includes('Melewati Estimasi')&&document.documentElement.scrollWidth<=innerWidth})()"),'overdue badge appears only after the estimate and only while processing in '+view+' on '+device);
+   await screenshot('tracking-overdue-'+view+'-'+device);
+  }
+  await navigate('index.php?view=laporan');await run("document.querySelector('[name=jenis_pelaksanaan]').value='Perbaikan / Penggantian Unit RS';document.querySelector('form.filters').requestSubmit()");
+  await until("new URL(location.href).searchParams.get('jenis_pelaksanaan')==='Perbaikan / Penggantian Unit RS'&&!!document.querySelector('.table-wrap')");
+  check(await run("(()=>{const links=[...document.querySelectorAll('.heading-actions a')];return document.querySelector('[name=jenis_pelaksanaan]').value==='Perbaikan / Penggantian Unit RS'&&links.length===2&&links.every(a=>new URL(a.href).searchParams.get('jenis_pelaksanaan')==='Perbaikan / Penggantian Unit RS')&&document.querySelector('thead').textContent.includes('Jenis Pelaksanaan')&&document.querySelector('thead').textContent.includes('Tanggal Selesai')&&document.documentElement.scrollWidth<=innerWidth})()"),'method filter, calendar columns and PDF/XLSX links remain consistent on '+device);
+  await screenshot('tracking-method-report-'+device);
+ }
+ const kindQuery='jenis_pelaksanaan='+encodeURIComponent('Perbaikan / Penggantian Unit RS'),kindReport=(await admin.call('laporan/rekapitulasi?'+kindQuery)).data;
+ const kindPdf=Buffer.from(await(await fetch(base+'index.php?view=laporan&'+kindQuery+'&export=pdf',{headers:{Cookie:admin.cookie}})).arrayBuffer());
+ writeFileSync(path.join(artifacts,'rekap-kind.pdf'),kindPdf);writeFileSync(path.join(artifacts,'report-kind-expected.json'),JSON.stringify({ids:kindReport.rows.map(r=>r.no_pengajuan),totals:kindReport.totals,tracking:kindReport.rows.map(r=>r.tindak_lanjut)}));
+ const kindBook=unzip(Buffer.from(await(await fetch(base+'index.php?view=laporan&'+kindQuery+'&export=xlsx',{headers:{Cookie:admin.cookie}})).arrayBuffer()))['xl/worksheets/sheet1.xml'];
+ const trackingBookCheck=(sheet,rows)=>{const doc=new DOMParser().parseFromString(sheet,'application/xml'),date=value=>value?value.slice(0,10).split('-').reverse().join('/'):'';return !doc.querySelector('parsererror')&&rows.every((r,i)=>['N','O','P'].every((col,j)=>doc.querySelector('c[r="'+col+(i+3)+'"]').textContent===[r.tindak_lanjut.jenis_pelaksanaan??'',date(r.tindak_lanjut.estimasi_selesai),date(r.tindak_lanjut.tgl_selesai)][j]));};
+ check(await run('('+trackingBookCheck.toString()+')('+JSON.stringify(kindBook)+','+JSON.stringify(kindReport.rows)+')'),'method-filtered XLSX preserves each row method, estimate and actual calendar date');
  await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1050,mobile:false,deviceScaleFactor:1});
  async function typePassword(name,value){await run("(()=>{const i=document.querySelector('[name="+name+"]');i.focus();i.select();})()");await cdp('Input.insertText',{text:value});}
  await navigate('index.php?view=account');

@@ -109,7 +109,7 @@ function letter_main_grids(array $r,array $signers): array {
     $financeDecision=$f?$f['status_validasi']."\n".letter_compact_date($f['validated_at'],true):($r['keuangan_sudah_divalidasi']?'Rincian dibatasi':'Belum Divalidasi');
     $financeNote=$f?'Jml Disetujui: '.$f['jumlah_disetujui']."\nPagu Disetujui: ".money($f['anggaran_disetujui'])."\nCatatan Keuangan: ".letter_plain($f['catatan']):($r['keuangan_sudah_divalidasi']?'Validasi anggaran sudah tercatat. Rincian dan pengesahan Keuangan memerlukan izin Lihat validasi Keuangan.':'Belum dilakukan validasi anggaran oleh Bagian Keuangan.');
     $financePerson=$f?letter_plain($signers[2]['person']['nama'])."\nNIP/NIK: ".letter_plain($signers[2]['person']['nik']):$signers[2]['person']['nama'];
-    $execution=$s['status_tindak_lanjut'];if($execution!=='Belum Ditindaklanjuti'&&!empty($s['updated_at']))$execution.="\n".letter_compact_date($s['updated_at'],true);
+    $execution=$s['status_tindak_lanjut']."\nJenis: ".letter_plain($s['jenis_pelaksanaan']??null)."\nEstimasi: ".execution_date($s['estimasi_selesai']??null)."\nSelesai: ".execution_date($s['tgl_selesai']??null);
     $history=[
         [$c(43,'Tahapan Proses',true,true),$c(46,'Keputusan & Waktu',true,true),$c(93,'Rincian Nominal, Referensi & Catatan',true,true)],
         [$c(43,"1. Verifikasi Penunjang (PJ)\n".$pjPerson),$c(46,$pjDecision,true),$c(93,$pjNote)],

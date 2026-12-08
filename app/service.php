@@ -1,5 +1,8 @@
 <?php
 declare(strict_types=1);
+const INTERNAL_EXECUTION_STATUS='Perbaikan / Penggantian Unit RS';
+const EXECUTION_TYPES=['Pembelian / Pengadaan','Pengerjaan / Jasa',INTERNAL_EXECUTION_STATUS];
+const EXECUTION_STATES=['Belum Ditindaklanjuti','Sedang Diproses','Selesai'];
 function employee(string $nik): array {
     $r=sql(db('SIMRS'),'SELECT nik,nama,bidang,departemen,jbtn,stts_aktif FROM pegawai WHERE nik=?',[$nik])->fetch();if(!$r)fail('NIK tidak ditemukan di SIMRS.');return $r;
 }
@@ -9,7 +12,7 @@ function source_record(string $id): array {
 }
 function default_extension(array $r): array {
     $status=match($r['status']){'Disetujui'=>'Disetujui PJ','Ditolak'=>'Ditolak PJ',default=>'Menunggu Verifikasi PJ'};
-    return ['no_pengajuan'=>$r['no_pengajuan'],'status_proses'=>$status,'status_tindak_lanjut'=>'Belum Ditindaklanjuti','version'=>0,'catatan_pj'=>null,'nilai_realisasi'=>null,'no_referensi_pengadaan'=>null,'catatan_tindak_lanjut'=>null,'tgl_verifikasi_pj'=>null];
+    return ['no_pengajuan'=>$r['no_pengajuan'],'status_proses'=>$status,'status_tindak_lanjut'=>'Belum Ditindaklanjuti','jenis_pelaksanaan'=>null,'estimasi_selesai'=>null,'tgl_selesai'=>null,'version'=>0,'catatan_pj'=>null,'nilai_realisasi'=>null,'no_referensi_pengadaan'=>null,'catatan_tindak_lanjut'=>null,'tgl_verifikasi_pj'=>null];
 }
 function aggregate(array $rows): array {
     if(!$rows)return [];$ext=[];$fin=[];
@@ -23,7 +26,7 @@ function approved_only(): bool {return can('PENGAJUAN_FILTER_PJ_APPROVED')&&!can
 function ensure_record_scope(array $r): void {if(approved_only()&&$r['tindak_lanjut']['status_proses']!=='Disetujui PJ')fail('Pengajuan ini di luar cakupan akses Anda.',403);}
 function execution_ready(array $r): bool {
     return ($r['tindak_lanjut']['status_proses']??null)==='Disetujui PJ'
-        && in_array($r['validasi_keuangan']['status_validasi']??null,['Disetujui Keuangan','Disetujui Sebagian'],true);
+        && in_array($r['validasi_keuangan']['status_validasi']??null,['Disetujui Keuangan','Disetujui Sebagian','Ditolak Keuangan'],true);
 }
 function has_execution_permission(): bool {
     foreach(['TINDAK_LANJUT_UPDATE','TINDAK_LANJUT_CLOSE','LAMPIRAN_BAST_VIEW','LAMPIRAN_BAST_UPLOAD'] as $permission)if(can($permission))return true;
@@ -34,6 +37,7 @@ function record_detail(string $id): array {
     $executionReady=execution_ready($r);
     // Compute from the real financial decision before redacting financial details.
     $r['tahap_pelaksanaan_terbuka']=$executionReady&&has_execution_permission();
+    $r['pelaksanaan_tanpa_anggaran']=$r['tahap_pelaksanaan_terbuka']&&($r['validasi_keuangan']['status_validasi']??null)==='Ditolak Keuangan';
     $r['lampiran']=array_values(array_filter(sql(db(),'SELECT id_lampiran,no_pengajuan,jenis_lampiran,nama_file_asli,keterangan_gambar,uploaded_at FROM lampiran_pengajuan_inventaris WHERE no_pengajuan=? ORDER BY id_lampiran',[$id])->fetchAll(),fn($a)=>$a['jenis_lampiran']==='SURVEI_TEKNIS'?can('LAMPIRAN_SURVEI_VIEW'):($executionReady&&can('LAMPIRAN_BAST_VIEW'))));
     $logs=sql(db(),'SELECT l.*,u.nama_tampilan AS nama_aktor FROM log_status_pengajuan l LEFT JOIN web_users u ON u.id_user=l.id_user_aktor WHERE l.no_pengajuan=? ORDER BY l.id_log DESC LIMIT 100',[$id])->fetchAll();
     $r['logs']=array_values(array_filter($logs,fn($l)=>can('VALIDASI_KEUANGAN_VIEW')||$l['aksi_permission']!=='VALIDASI_KEUANGAN_ACTION'));
@@ -48,7 +52,8 @@ function filters(array $input,bool $report=false): array {
     $pj=(string)($input['pj']??'');if(!$report&&approved_only())$pj='Disetujui PJ';
     if($pj&&!in_array($pj,['Menunggu Verifikasi PJ','Cek Teknis','Disetujui PJ','Ditolak PJ'],true))fail('Status PJ tidak valid.');
     $urgency=(string)($input['urgensi']??'');if($urgency&&!in_array($urgency,['Biasa','Cito','Emergensi'],true))fail('Urgensi tidak valid.');
-    return ['from'=>$from,'to'=>$to,'q'=>mb_substr(trim((string)($input['q']??'')),0,100),'pj'=>$pj,'urgensi'=>$urgency,'unit'=>mb_substr(trim((string)($input['unit']??'')),0,100),'departemen'=>text_input($input,'departemen',4),'pemohon'=>text_input($input,'pemohon',20),'page'=>max(1,(int)($input['page']??1))];
+    $type=(string)($input['jenis_pelaksanaan']??'');if($type!==''&&!in_array($type,EXECUTION_TYPES,true))fail('Jenis pelaksanaan tidak valid.');
+    return ['from'=>$from,'to'=>$to,'q'=>mb_substr(trim((string)($input['q']??'')),0,100),'pj'=>$pj,'urgensi'=>$urgency,'unit'=>mb_substr(trim((string)($input['unit']??'')),0,100),'departemen'=>text_input($input,'departemen',4),'pemohon'=>text_input($input,'pemohon',20),'jenis_pelaksanaan'=>$type,'page'=>max(1,(int)($input['page']??1))];
 }
 function report_departments(): array {return sql(db('SIMRS'),'SELECT dep_id,nama FROM departemen ORDER BY nama,dep_id')->fetchAll();}
 function report_requesters(string $query): array {
@@ -64,6 +69,10 @@ function source_where(array $f): array {
     if($f['unit']!==''){$w[]='pem.departemen=?';$a[]=$f['unit'];}if($f['urgensi']!==''){$w[]='p.urgensi=?';$a[]=$f['urgensi'];}
     if(($f['departemen']??'')!==''){$w[]='dep.dep_id=?';$a[]=$f['departemen'];}
     if(($f['pemohon']??'')!==''){$w[]='p.nik=?';$a[]=$f['pemohon'];}
+    if(($f['jenis_pelaksanaan']??'')!==''){
+        $ids=sql(db(),'SELECT no_pengajuan FROM tindak_lanjut_pengajuan WHERE jenis_pelaksanaan=?',[$f['jenis_pelaksanaan']])->fetchAll(PDO::FETCH_COLUMN);
+        if(!$ids)$w[]='0=1';else{$w[]='p.no_pengajuan IN ('.implode(',',array_fill(0,count($ids),'?')).')';array_push($a,...$ids);}
+    }
     if($f['pj']!==''){
         $ids=sql(db(),'SELECT no_pengajuan,status_proses FROM tindak_lanjut_pengajuan')->fetchAll();$matching=[];$other=[];
         foreach($ids as $i){if($i['status_proses']===$f['pj'])$matching[]=$i['no_pengajuan'];else $other[]=$i['no_pengajuan'];}
@@ -87,8 +96,8 @@ function audit(?string $id,string $permission,string $note,?array $state=null): 
     sql(db(),'INSERT INTO log_status_pengajuan(no_pengajuan,nik_aktor,id_user_aktor,aksi_permission,status_proses,status_validasi,status_tindak_lanjut,catatan_log,created_at) VALUES(?,?,?,?,?,?,?,?,?)',[$id,user()['nik'],user()['id_user'],$permission,$s['status_proses']??null,$f?:null,$s['status_tindak_lanjut']??null,mb_substr($note,0,255),now()]);
 }
 function lock_extension(array $r,array $input): array {
-    $d=default_extension($r);sql(db(),'INSERT IGNORE INTO tindak_lanjut_pengajuan(no_pengajuan,status_proses,updated_at) VALUES(?,?,?)',[$r['no_pengajuan'],$d['status_proses'],now()]);
     $s=sql(db(),'SELECT * FROM tindak_lanjut_pengajuan WHERE no_pengajuan=? FOR UPDATE',[$r['no_pengajuan']])->fetch();
+    if(!$s){$d=default_extension($r);sql(db(),'INSERT IGNORE INTO tindak_lanjut_pengajuan(no_pengajuan,status_proses,updated_at) VALUES(?,?,?)',[$r['no_pengajuan'],$d['status_proses'],now()]);$s=sql(db(),'SELECT * FROM tindak_lanjut_pengajuan WHERE no_pengajuan=? FOR UPDATE',[$r['no_pengajuan']])->fetch();}
     if((int)($input['version']??-1)!==(int)$s['version'])fail('Data telah berubah. Muat ulang detail sebelum menyimpan.',409);
     if(sql(db(),"SELECT id_job FROM sync_jobs WHERE no_pengajuan=? AND status IN ('pending','review') LIMIT 1",[$r['no_pengajuan']])->fetchColumn())fail('Pengajuan menunggu rekonsiliasi sinkronisasi. Hubungi administrator.',409);
     $r['tindak_lanjut']=$s;ensure_record_scope($r);return $s;
@@ -104,49 +113,59 @@ function mutate(string $id,string $action,array $input): void {
             $status=(string)($input['status_proses']??'');if(!in_array($status,['Cek Teknis','Disetujui PJ','Ditolak PJ'],true))fail('Status verifikasi tidak valid.');
             if($f||$s['status_tindak_lanjut']!=='Belum Ditindaklanjuti')fail('Verifikasi dikunci setelah validasi Keuangan atau pelaksanaan.');
             if(in_array($s['status_proses'],['Disetujui PJ','Ditolak PJ'],true))fail('Keputusan PJ sudah final.');
-            $note=text_input($input,'catatan_pj',255,true);
-            if($status!=='Cek Teknis'){
-                if(env('SIMRS_SYNC_ENABLED')!=='1')fail('Sinkronisasi SIMRS belum aktif. Hubungi administrator untuk mengaktifkannya. Keputusan PJ belum disimpan.',409);
-                $target=$status==='Disetujui PJ'?'Disetujui':'Ditolak';
-                // Journal commits first so an interrupted distributed commit can be recovered.
-                $web->rollBack();sql($web,'INSERT INTO sync_jobs(no_pengajuan,nik_aktor,id_user_aktor,target_pj,target_simrs,source_status,expected_version,catatan,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',[$id,$nik,user()['id_user'],$status,$target,$r['status'],$s['version'],$note,now(),now()]);$job=(int)$web->lastInsertId();
-                $web->beginTransaction();sql($web,'INSERT IGNORE INTO tindak_lanjut_pengajuan(no_pengajuan,status_proses,updated_at) VALUES(?,?,?)',[$id,default_extension($r)['status_proses'],now()]);
-                $s=sql($web,'SELECT * FROM tindak_lanjut_pengajuan WHERE no_pengajuan=? FOR UPDATE',[$id])->fetch();
-                if((int)$s['version']!==(int)$input['version']||sql($web,"SELECT id_job FROM sync_jobs WHERE no_pengajuan=? AND status IN ('pending','review') AND id_job<>? LIMIT 1",[$id,$job])->fetchColumn()||sql($web,'SELECT no_pengajuan FROM validasi_pengajuan_inventaris WHERE no_pengajuan=?',[$id])->fetchColumn())fail('Data berubah atau sinkronisasi lain sedang berlangsung.',409);
-                try {
-                    $remote=db('SIMRS');$remote->beginTransaction();$current=sql($remote,'SELECT status FROM pengajuan_inventaris WHERE no_pengajuan=? FOR UPDATE',[$id])->fetchColumn();if($current!==$r['status'])fail('Status SIMRS berubah. Muat ulang.',409);
-                    sql($remote,'UPDATE pengajuan_inventaris SET status=? WHERE no_pengajuan=? AND status=?',[$target,$id,$r['status']]);
-                } catch (PDOException $syncError) {
-                    error_log('[SPSDP-26] SIMRS sync job '.$job.' failed; SQLSTATE '.(string)$syncError->getCode());
-                    throw new AppError('Sinkronisasi ke SIMRS gagal. Keputusan PJ belum disimpan. Hubungi administrator untuk memeriksa koneksi dan izin pembaruan status SIMRS.',503,$syncError);
-                }
-            }
-            sql($web,'UPDATE tindak_lanjut_pengajuan SET status_proses=?,nik_pj_verifikator=?,catatan_pj=?,tgl_verifikasi_pj=? WHERE no_pengajuan=?',[$status,$nik,$note,now(),$id]);audit($id,$p,$note);
+            $note=text_input($input,'catatan_pj',255);$note=$note===''?null:$note;
+            sql($web,'UPDATE tindak_lanjut_pengajuan SET status_proses=?,nik_pj_verifikator=?,catatan_pj=?,tgl_verifikasi_pj=? WHERE no_pengajuan=?',[$status,$nik,$note,now(),$id]);audit($id,$p,$note??'Verifikasi PJ: '.$status.'.');
         }elseif($action==='finance'){
             if($s['status_proses']!=='Disetujui PJ')fail('Validasi Keuangan hanya untuk pengajuan Disetujui PJ.');if($f)fail('Validasi Keuangan sudah final.');
-            $status=(string)($input['status_validasi']??'');if(!in_array($status,['Disetujui Keuangan','Disetujui Sebagian','Ditolak Keuangan'],true))fail('Keputusan Keuangan tidak valid.');
-            $qty=decimal_input($input,'jumlah_disetujui');$budget=decimal_input($input,'anggaran_disetujui');$note=text_input($input,'catatan',200,true);
-            if((float)$qty>(float)$r['jumlah'])fail('Jumlah disetujui melebihi jumlah pengajuan.');
-            if($status==='Ditolak Keuangan'&&((float)$qty!==0.0||(float)$budget!==0.0))fail('Penolakan harus memakai jumlah dan anggaran nol.');
-            if($status!=='Ditolak Keuangan'&&((float)$qty<=0||(float)$budget<=0))fail('Persetujuan memerlukan jumlah dan anggaran lebih dari nol.');
-            if($status==='Disetujui Keuangan'&&(float)$qty!==(float)$r['jumlah'])fail('Persetujuan penuh harus sesuai jumlah pengajuan.');
-            sql($web,'INSERT INTO validasi_pengajuan_inventaris(no_pengajuan,nik_validator,validated_at,status_validasi,jumlah_disetujui,anggaran_disetujui,catatan) VALUES(?,?,?,?,?,?,?)',[$id,$nik,now(),$status,$qty,$budget,$note]);audit($id,$p,$note);
+            $decision=finance_decision($input,$r);$status=$decision['status_validasi'];$note=$decision['catatan'];
+            if(env('SIMRS_SYNC_ENABLED')!=='1')fail('Sinkronisasi SIMRS belum aktif. Hubungi administrator untuk mengaktifkannya. Keputusan Keuangan belum disimpan.',409);
+            if(finance_sync_missing_columns())fail('Jurnal sinkronisasi Keuangan belum siap. Jalankan php bin/migrate-finance-sync.php --apply pada server aplikasi.',409);
+            $target=finance_sync_target($status);$at=now();
+            // Reserve the decision and persist its complete intent while holding the local row lock.
+            // This also preserves a materialized legacy source approval for crash recovery.
+            sql($web,"INSERT INTO sync_jobs(no_pengajuan,nik_aktor,id_user_aktor,target_pj,target_simrs,source_status,expected_version,catatan,created_at,updated_at,sync_stage,target_finance,jumlah_disetujui,anggaran_disetujui) VALUES(?,?,?,?,?,?,?,?,?,?,'finance',?,?,?)",[$id,$nik,user()['id_user'],'Disetujui PJ',$target,$r['status'],$s['version'],$note,$at,$at,$status,$decision['jumlah_disetujui'],$decision['anggaran_disetujui']]);$job=(int)$web->lastInsertId();$web->commit();
+            $web->beginTransaction();$s=sql($web,'SELECT * FROM tindak_lanjut_pengajuan WHERE no_pengajuan=? FOR UPDATE',[$id])->fetch();
+            if(!$s||(int)$s['version']!==(int)$input['version']||$s['status_proses']!=='Disetujui PJ'||$s['status_tindak_lanjut']!=='Belum Ditindaklanjuti'||sql($web,"SELECT id_job FROM sync_jobs WHERE no_pengajuan=? AND status IN ('pending','review') AND id_job<>? LIMIT 1",[$id,$job])->fetchColumn()||sql($web,'SELECT no_pengajuan FROM validasi_pengajuan_inventaris WHERE no_pengajuan=?',[$id])->fetchColumn())fail('Data berubah atau sinkronisasi lain sedang berlangsung.',409);
+            try{
+                $remote=db('SIMRS');$engine=sql($remote,'SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?',['pengajuan_inventaris'])->fetchColumn();
+                if(strtoupper((string)$engine)!=='INNODB')fail('Sinkronisasi Keuangan memerlukan tabel pengajuan SIMRS dengan transaksi InnoDB. Keputusan Keuangan belum disimpan.',503);
+                $remote->beginTransaction();$current=sql($remote,'SELECT * FROM pengajuan_inventaris WHERE no_pengajuan=? FOR UPDATE',[$id])->fetch();
+                if(!$current||$current['status']!==$r['status']||(float)$current['jumlah']!==(float)$r['jumlah'])fail('Data atau status SIMRS berubah. Muat ulang sebelum memvalidasi Keuangan.',409);
+                sql($remote,'UPDATE pengajuan_inventaris SET status=? WHERE no_pengajuan=? AND status=?',[$target,$id,$r['status']]);
+            }catch(PDOException $syncError){
+                if(sync_is_conflict($syncError))throw new AppError('Data sedang diproses pengguna lain. Muat ulang dan coba kembali.',409,$syncError);
+                error_log('[SPSDP-35] SIMRS finance sync job '.$job.' failed; SQLSTATE '.(string)$syncError->getCode());
+                throw new AppError('Sinkronisasi ke SIMRS gagal. Keputusan Keuangan belum disimpan. Hubungi administrator untuk memeriksa koneksi dan izin pembaruan status SIMRS.',503,$syncError);
+            }
+            save_finance_decision($id,$nik,$at,$decision);audit($id,$p,$note);
         }elseif($action==='progress'){
-            if(!$executionReady)fail('Pelaksanaan memerlukan persetujuan PJ dan Keuangan.');if($s['status_tindak_lanjut']==='Selesai')fail('Pekerjaan sudah selesai dan dikunci.');
-            $status=(string)($input['status_tindak_lanjut']??'');if(!in_array($status,['On Proses Pembelian','On Proses Pengerjaan','Selesai'],true))fail('Status pelaksanaan tidak valid.');
+            if(!$executionReady)fail('Pelaksanaan memerlukan persetujuan PJ dan keputusan validasi Keuangan.');if($s['status_tindak_lanjut']==='Selesai')fail('Pekerjaan sudah selesai dan dikunci.');
+            if(!execution_tracking_ready())fail('Schema pelaksanaan belum siap. Jalankan php bin/migrate-execution-tracking.php --apply pada server aplikasi.',409);
+            $status=(string)($input['status_tindak_lanjut']??'');if(!in_array($status,EXECUTION_STATES,true))fail('Status pelaksanaan tidak valid.');
+            $nonBudget=$f['status_validasi']==='Ditolak Keuangan';
+            if(array_key_exists('tgl_selesai',$input))fail('Tanggal selesai diisi otomatis oleh sistem.');
+            $type=array_key_exists('jenis_pelaksanaan',$input)?$input['jenis_pelaksanaan']:($s['jenis_pelaksanaan']??null);$type=trim((string)$type);$type=$type===''?null:$type;
+            if($nonBudget)$type=INTERNAL_EXECUTION_STATUS;
+            if($type!==null&&!in_array($type,$nonBudget?[INTERNAL_EXECUTION_STATUS]:array_slice(EXECUTION_TYPES,0,2),true))fail('Jenis pelaksanaan tidak sesuai keputusan Keuangan.');
+            if($status!=='Belum Ditindaklanjuti'&&$type===null)fail('Pilih jenis pelaksanaan sebelum memproses atau menyelesaikan pekerjaan.');
+            $estimate=array_key_exists('estimasi_selesai',$input)?trim((string)($input['estimasi_selesai']??'')):($s['estimasi_selesai']??'');
+            $estimate=date_filter($estimate??'');if($estimate!==''&&($estimate<$r['tanggal']||substr($estimate,0,4)<'1000'))fail('Estimasi selesai tidak boleh sebelum tanggal pengajuan.');
+            if($status==='Sedang Diproses'&&$estimate==='')fail('Estimasi selesai wajib diisi saat Sedang Diproses.');
+            if(!can('TINDAK_LANJUT_UPDATE')&&($type!==($s['jenis_pelaksanaan']??null)||($estimate?:null)!==($s['estimasi_selesai']??null)))fail('Perubahan metode dan estimasi memerlukan izin Perbarui progres.',403);
             if($status==='Selesai'&&!sql($web,"SELECT id_lampiran FROM lampiran_pengajuan_inventaris WHERE no_pengajuan=? AND jenis_lampiran='BUKTI_SERAH_TERIMA' LIMIT 1",[$id])->fetchColumn())fail('Unggah minimal satu bukti serah terima sebelum menutup pekerjaan.');
             $closing=$status==='Selesai';
             // Omitted PATCH fields keep their previous values; explicit blanks/null clear them.
             $values=$input+['nilai_realisasi'=>$s['nilai_realisasi'],'no_referensi_pengadaan'=>$s['no_referensi_pengadaan'],'catatan_tindak_lanjut'=>$s['catatan_tindak_lanjut']];
-            $value=trim((string)($values['nilai_realisasi']??''))===''?null:decimal_input($values,'nilai_realisasi');
-            if($closing&&$value===null)fail('Nilai realisasi wajib diisi saat menyelesaikan pekerjaan.');
-            $ref=text_input($values,'no_referensi_pengadaan',100,$closing);$note=text_input($values,'catatan_tindak_lanjut',255,$closing);
+            $value=$nonBudget||trim((string)($values['nilai_realisasi']??''))===''?null:decimal_input($values,'nilai_realisasi');
+            if($closing&&!$nonBudget&&$value===null)fail('Nilai realisasi wajib diisi saat menyelesaikan pekerjaan.');
+            $ref=$nonBudget?'':text_input($values,'no_referensi_pengadaan',100,$closing);$note=text_input($values,'catatan_tindak_lanjut',255,$closing);
             $ref=$ref===''?null:$ref;$note=$note===''?null:$note;
-            sql($web,'UPDATE tindak_lanjut_pengajuan SET status_tindak_lanjut=?,nilai_realisasi=?,no_referensi_pengadaan=?,catatan_tindak_lanjut=? WHERE no_pengajuan=?',[$status,$value,$ref,$note,$id]);audit($id,$p,$note??'Status pelaksanaan: '.$status.'.');
+            $completed=$closing?now():null;
+            sql($web,'UPDATE tindak_lanjut_pengajuan SET jenis_pelaksanaan=?,status_tindak_lanjut=?,estimasi_selesai=?,tgl_selesai=?,nilai_realisasi=?,no_referensi_pengadaan=?,catatan_tindak_lanjut=? WHERE no_pengajuan=?',[$type,$status,$estimate?:null,$completed,$value,$ref,$note,$id]);audit($id,$p,($note??'Status pelaksanaan: '.$status.'.').' | Metode: '.($type??'—').' | Estimasi: '.($estimate?:'—'));
         }else{
             $kind=(string)($input['jenis_lampiran']??'');if(!in_array($kind,['SURVEI_TEKNIS','BUKTI_SERAH_TERIMA'],true))fail('Jenis lampiran tidak valid.');
             if($s['status_tindak_lanjut']==='Selesai'||($kind==='SURVEI_TEKNIS'&&$f))fail('Lampiran sudah dikunci pada tahap ini.');
-            if($kind==='BUKTI_SERAH_TERIMA'&&!$executionReady)fail('Bukti serah terima memerlukan persetujuan PJ dan Keuangan.');
+            if($kind==='BUKTI_SERAH_TERIMA'&&!$executionReady)fail('Bukti serah terima memerlukan persetujuan PJ dan keputusan validasi Keuangan.');
             if($action==='delete_attachment'){
                 $a=sql($web,'SELECT * FROM lampiran_pengajuan_inventaris WHERE id_lampiran=? AND no_pengajuan=? AND jenis_lampiran=?',[(int)($input['id_lampiran']??0),$id,$kind])->fetch();if(!$a)fail('Lampiran tidak ditemukan.',404);
                 sql($web,'DELETE FROM lampiran_pengajuan_inventaris WHERE id_lampiran=?',[$a['id_lampiran']]);$fileDelete=storage_root().'/'.$a['path_file'];audit($id,$p,'Hapus lampiran '.$a['nama_file_asli']);
@@ -163,8 +182,9 @@ function mutate(string $id,string $action,array $input): void {
         }
         bump($id);if($remote&&$remote->inTransaction()){$remoteCommitted=true;$remote->commit();}if($job)sql($web,"UPDATE sync_jobs SET status='applied',updated_at=? WHERE id_job=?",[now(),$job]);$web->commit();
         if($fileDelete&&is_file($fileDelete))unlink($fileDelete);
-    }catch(Throwable $e){try{if($remote&&$remote->inTransaction())$remote->rollBack();}catch(Throwable $rollbackError){error_log('[SPSDP-26] SIMRS rollback could not be confirmed for job '.($job??0));}if($web->inTransaction())$web->rollBack();if($fileCreated&&is_file($fileCreated))unlink($fileCreated);
+    }catch(Throwable $e){try{if($remote&&$remote->inTransaction())$remote->rollBack();}catch(Throwable $rollbackError){error_log('[SPSDP-35] SIMRS rollback could not be confirmed for job '.($job??0));}if($web->inTransaction())$web->rollBack();if($fileCreated&&is_file($fileCreated))unlink($fileCreated);
         if($job){try{sql($web,'UPDATE sync_jobs SET status=?,error_message=?,updated_at=? WHERE id_job=?',[$remoteCommitted?'pending':'failed','Perlu pemeriksaan melalui bin/reconcile.php',now(),$job]);}catch(Throwable $ignored){error_log('Cannot update sync journal '.$job);}}
+        if(sync_is_conflict($e))throw new AppError('Data sedang diproses pengguna lain. Muat ulang dan coba kembali.',409,$e);
         throw $e;
     }
 }

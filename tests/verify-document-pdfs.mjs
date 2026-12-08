@@ -18,6 +18,7 @@ for(const [name,roles] of [
  ['execution',['Pengaju','Penunjang (PJ)']],['photos',['Pengaju','Penunjang (PJ)','Keuangan']],
  ['pj-rejected',['Pengaju','Penunjang (PJ)']],['full-approved',['Pengaju','Penunjang (PJ)','Keuangan']],
  ['finance-rejected',['Pengaju','Penunjang (PJ)','Keuangan']],['source-approved-only',['Pengaju']],
+ ['nonbudget-completed-desktop',['Pengaju','Penunjang (PJ)','Keuangan']],['nonbudget-completed-mobile',['Pengaju','Penunjang (PJ)','Keuangan']],
  ['long',['Pengaju','Penunjang (PJ)','Keuangan']],['unbroken',['Pengaju','Penunjang (PJ)','Keuangan']],['newlines',['Pengaju','Penunjang (PJ)','Keuangan']]
 ]){
  const pdf=await getDocument({data:new Uint8Array(readFileSync(path.join(artifacts,'letter-'+name+'.pdf'))),standardFontDataUrl:path.join(modules,'pdfjs-dist/standard_fonts').replaceAll('\\','/')+'/',isEvalSupported:false}).promise;
@@ -47,7 +48,7 @@ for(const [name,roles] of [
   for(let col=0;col<3;col++){
    const x=Math.round((14+col*182/3)*viewport.width/210),w=Math.round((182/3-3)*viewport.width/210);
    const pixels=ctx.getImageData(x,cropTop,w,cropHeight).data,gray=new Uint8ClampedArray(w*cropHeight);
-   let scanViewport=viewport,jsResult=jsQR(pixels,w,cropHeight,{inversionAttempts:'dontInvert'});
+   let scanViewport=viewport,scanPixels=pixels,scanWidth=w,scanHeight=cropHeight,jsResult=jsQR(pixels,w,cropHeight,{inversionAttempts:'dontInvert'});
    // Camera sampling density varies. Retry a separate PDF rasterization when a
    // single resolution aliases module edges; never alter or regenerate the QR data.
    for(const scale of [3,5]){
@@ -57,14 +58,24 @@ for(const [name,roles] of [
      await page.render({canvasContext:c.getContext('2d'),viewport:v}).promise;alternateCanvases.set(scale,{v,c});
     }
     const {v,c}=alternateCanvases.get(scale),left=Math.round((14+col*182/3)*v.width/210),width=Math.round((182/3-3)*v.width/210),top=Math.max(0,Math.floor((view.height-heading.transform[5]+2)*scale)),height=Math.min(Math.round(47*72/25.4*scale),c.height-top);
-    jsResult=jsQR(c.getContext('2d').getImageData(left,top,width,height).data,width,height,{inversionAttempts:'dontInvert'});if(jsResult)scanViewport=v;
+    const alternatePixels=c.getContext('2d').getImageData(left,top,width,height).data;
+    jsResult=jsQR(alternatePixels,width,height,{inversionAttempts:'dontInvert'});if(jsResult){scanViewport=v;scanPixels=alternatePixels;scanWidth=width;scanHeight=height;}
    }
    if(jsResult){
     const payload=JSON.parse(jsResult.data);found.set(payload.peran,payload);
-    const a=jsResult.location.topLeftCorner,b=jsResult.location.topRightCorner,codeWidth=Math.hypot(a.x-b.x,a.y-b.y)*210/scanViewport.width;
+    // Detector corners estimate a perspective quadrilateral and can overshoot by
+    // part of a module even on a flat PDF. Measure the printed black extent in
+    // the decoded QR region instead, retaining the four-module quiet-zone check.
+    const corners=['topLeftCorner','topRightCorner','bottomLeftCorner','bottomRightCorner'].map(key=>jsResult.location[key]);
+    const margin=Math.hypot(corners[0].x-corners[1].x,corners[0].y-corners[1].y)/(17+4*jsResult.version)*1.5;
+    const left=Math.max(0,Math.floor(Math.min(...corners.map(p=>p.x))-margin)),right=Math.min(scanWidth-1,Math.ceil(Math.max(...corners.map(p=>p.x))+margin));
+    const top=Math.max(0,Math.floor(Math.min(...corners.map(p=>p.y))-margin)),bottom=Math.min(scanHeight-1,Math.ceil(Math.max(...corners.map(p=>p.y))+margin));
+    let inkLeft=scanWidth,inkRight=-1;
+    for(let y=top;y<=bottom;y++)for(let x=left;x<=right;x++){const offset=(y*scanWidth+x)*4;if(scanPixels[offset]<96&&scanPixels[offset+1]<96&&scanPixels[offset+2]<96){inkLeft=Math.min(inkLeft,x);inkRight=Math.max(inkRight,x);}}
+    const codeWidth=(inkRight-inkLeft+1)*210/scanViewport.width;
     const moduleWidth=codeWidth/(17+4*jsResult.version);
     const quietModules=(36-codeWidth)/(2*moduleWidth);
-    check(codeWidth>=29&&codeWidth<=34&&moduleWidth>=.25&&quietModules>=3.8,'QR has sufficient physical module size and four-module quiet zone: '+name+' '+payload.peran);
+    check(codeWidth>=29&&codeWidth<=34&&moduleWidth>=.25&&quietModules>=3.8,'QR has sufficient physical module size and four-module quiet zone: '+name+' '+payload.peran+' '+JSON.stringify({codeWidth,moduleWidth,quietModules,version:jsResult.version,scale:scanViewport.scale}));
     continue;
    }
    for(let i=0;i<gray.length;i++)gray[i]=(pixels[i*4]+2*pixels[i*4+1]+pixels[i*4+2])/4;
@@ -86,6 +97,12 @@ for(const [name,roles] of [
  if(name==='completed')check(found.get('Keuangan').keputusan==='Disetujui Sebagian','partial financial approval QR records its actual decision');
  if(name==='pj-rejected')check(found.get('Penunjang (PJ)').keputusan==='Ditolak PJ','PJ rejection has its recorded decision in QR');
  if(name==='finance-rejected')check(found.get('Keuangan').keputusan==='Ditolak Keuangan','financial rejection has its recorded decision in QR');
+ if(name==='finance-rejected')check(allText.replace(/\s+/g,' ').includes('Perbaikan / Penggantian Unit RS'),'internal replacement status is printed completely in the formal letter');
+ if(name.startsWith('nonbudget-completed-')){
+  check(allText.replace(/\s+/g,' ').includes('Perbaikan / Penggantian Unit RS')&&allText.includes('Estimasi:')&&allText.includes('Selesai:'),'completed nonbudget letter preserves execution method and calendar date labels: '+name);
+  check(pdf.numPages===2&&photoPages===1&&allText.includes('Selesai memakai unit RS.')&&allText.includes('BUKTI SERAH TERIMA'),'rejected finance closure prints its recorded work and BAST on two pages: '+name);
+  check(found.get('Keuangan').keputusan==='Ditolak Keuangan'&&found.get('Penunjang (PJ)').keputusan==='Disetujui PJ','nonbudget closure preserves the distinct PJ and finance QR decisions: '+name);
+ }
  if(name==='full-approved')check(found.get('Keuangan').keputusan==='Disetujui Keuangan','full financial approval has its recorded decision in QR');
  if(name==='completed')check(pdf.numPages===2,'one survey and one handover share page two');
  if(['pending','technical','pj-rejected','full-approved','finance-rejected','source-approved-only','long','unbroken','newlines'].includes(name))check(pdf.numPages===1,'no blank or separate signature page without photos: '+name);

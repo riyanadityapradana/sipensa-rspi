@@ -63,3 +63,6 @@ function permissions_catalog(): array {return [
  'LAMPIRAN_SURVEI_VIEW'=>['Lampiran','Lihat foto survei'], 'LAMPIRAN_SURVEI_UPLOAD'=>['Lampiran','Unggah/hapus foto survei'], 'LAMPIRAN_BAST_VIEW'=>['Lampiran','Lihat bukti serah terima'], 'LAMPIRAN_BAST_UPLOAD'=>['Lampiran','Unggah/hapus bukti serah terima'],
  'VERIFIKASI_PJ_ACTION'=>['Verifikasi','Verifikasi teknis PJ'], 'VALIDASI_KEUANGAN_VIEW'=>['Keuangan','Lihat validasi Keuangan'], 'VALIDASI_KEUANGAN_ACTION'=>['Keuangan','Validasi anggaran'], 'TINDAK_LANJUT_UPDATE'=>['Pelaksanaan','Perbarui progres dan realisasi'], 'TINDAK_LANJUT_CLOSE'=>['Pelaksanaan','Tutup pekerjaan menjadi Selesai'], 'LAPORAN_REKAP_VIEW'=>['Laporan','Lihat/ekspor rekapitulasi'], 'USER_MANAGEMENT_MANAGE'=>['Administrasi','Kelola akun dan hak akses'] ];}
 require_once __DIR__.'/service.php';
+require_once __DIR__.'/sync.php';
+require_once __DIR__.'/execution.php';
+require_once __DIR__.'/execution-tracking.php';
